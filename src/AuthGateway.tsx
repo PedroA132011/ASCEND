@@ -1,27 +1,26 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { Emblem, SystemWindow } from "./SystemWindows";
+import { normalizeHandle } from "./community";
 import {
-  findAccountByEmail,
+  completePasswordRecovery,
   getPasswordChecks,
-  loadRegisteredAccounts,
-  loginLocalAccount,
-  registerLocalAccount,
-  resetLocalPassword,
-  type StoredAccount,
-} from "./auth";
-import { normalizeHandle, type ActivePeer } from "./community";
+  loginWithIdentifier,
+  registerCloudAccount,
+  requestPasswordRecovery,
+} from "./services/authService";
 
 type AuthMode = "login" | "register" | "recovery";
 
 export function AuthGateway({
-  activePeers,
+  passwordRecoveryPending = false,
+  onClearPasswordRecovery,
   onAuthenticated,
 }: {
-  activePeers: ActivePeer[];
-  onAuthenticated: (account: StoredAccount, options: { isNew: boolean }) => void;
+  passwordRecoveryPending?: boolean;
+  onClearPasswordRecovery?: () => void;
+  onAuthenticated: () => void;
 }) {
-  const [mode, setMode] = useState<AuthMode>("login");
-  const [registeredAccounts] = useState(() => loadRegisteredAccounts());
+  const [mode, setMode] = useState<AuthMode>(passwordRecoveryPending ? "recovery" : "login");
 
   // Login fields
   const [identifier, setIdentifier] = useState("");
@@ -43,15 +42,21 @@ export function AuthGateway({
 
   // Password recovery fields
   const [recoveryEmail, setRecoveryEmail] = useState("");
-  const [recoveryAccountName, setRecoveryAccountName] = useState("");
-  const [recoveryCodeSent, setRecoveryCodeSent] = useState("");
-  const [recoveryCodeInput, setRecoveryCodeInput] = useState("");
+  const [recoveryEmailSent, setRecoveryEmailSent] = useState(false);
   const [recoveryNewPass, setRecoveryNewPass] = useState("");
   const [recoveryConfirmPass, setRecoveryConfirmPass] = useState("");
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
+
+  useEffect(() => {
+    if (passwordRecoveryPending) {
+      setMode("recovery");
+      setError("");
+      setSuccess("Link de recuperação validado. Defina sua nova senha abaixo.");
+    }
+  }, [passwordRecoveryPending]);
 
   const passChecks = getPasswordChecks(regPassword);
 
@@ -60,10 +65,10 @@ export function AuthGateway({
     setError("");
     setSuccess("");
     if (next !== "recovery") {
-      setRecoveryCodeSent("");
-      setRecoveryCodeInput("");
+      setRecoveryEmailSent(false);
       setRecoveryNewPass("");
       setRecoveryConfirmPass("");
+      onClearPasswordRecovery?.();
     }
   }
 
@@ -73,17 +78,26 @@ export function AuthGateway({
     setSuccess("");
     setLoading(true);
     try {
-      const result = await loginLocalAccount({
-        identifier,
-        password: loginPassword,
-        remember,
-      });
+      const result = await loginWithIdentifier(identifier, loginPassword);
       if (!result.ok) {
         setError(result.error);
         return;
       }
-      setSuccess(`Acesso autorizado para ${result.account.displayName}. Inicializando sistema...`);
-      window.setTimeout(() => onAuthenticated(result.account, { isNew: false }), 220);
+      if (!remember) {
+        try {
+          sessionStorage.setItem("ascend.ephemeralSession", "1");
+        } catch {
+          /* ignore */
+        }
+      } else {
+        try {
+          sessionStorage.removeItem("ascend.ephemeralSession");
+        } catch {
+          /* ignore */
+        }
+      }
+      setSuccess("Acesso autorizado. Inicializando sistema sincronizado...");
+      onAuthenticated();
     } finally {
       setLoading(false);
     }
@@ -95,64 +109,69 @@ export function AuthGateway({
     setSuccess("");
     setLoading(true);
     try {
-      const result = await registerLocalAccount({
+      const result = await registerCloudAccount({
         displayName,
         username: username || normalizeHandle(displayName, ""),
         email,
         password: regPassword,
         confirmPassword,
         acceptedTerms,
-        remember,
-        peers: activePeers,
       });
       if (!result.ok) {
         setError(result.error);
         return;
       }
-      setSuccess(`Conta ${result.account.username} registrada! Preparando terminal...`);
-      window.setTimeout(() => onAuthenticated(result.account, { isNew: true }), 260);
+      if (result.needsEmailConfirmation) {
+        setSuccess(
+          `Conta registrada para ${result.email}! Confirme o link enviado ao seu e-mail para entrar.`,
+        );
+        setIdentifier(result.email);
+        setMode("login");
+        return;
+      }
+      setSuccess("Conta registrada! Preparando terminal sincronizado...");
+      onAuthenticated();
     } finally {
       setLoading(false);
     }
   }
 
-  function handleRecoveryRequest(e: FormEvent<HTMLFormElement>) {
+  async function handleRecoveryRequest(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     setError("");
     setSuccess("");
-    const found = findAccountByEmail(recoveryEmail);
-    if (!found) {
-      setError("Nenhuma conta local encontrada com esse endereço de e-mail.");
-      return;
+    setLoading(true);
+    try {
+      const result = await requestPasswordRecovery(recoveryEmail);
+      if (!result.ok) {
+        setError(result.error);
+        return;
+      }
+      setRecoveryEmailSent(true);
+      setSuccess(
+        "Se houver uma conta associada a este e-mail, enviaremos um link seguro de redefinição.",
+      );
+    } finally {
+      setLoading(false);
     }
-    const code = String(Math.floor(100000 + Math.random() * 900000));
-    setRecoveryAccountName(found.displayName);
-    setRecoveryCodeSent(code);
-    setSuccess(
-      `Instruções geradas para ${found.displayName}. Utilize o código local abaixo para redefinir sua senha.`,
-    );
   }
 
   async function handleRecoveryReset(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     setError("");
     setSuccess("");
-    if (recoveryCodeInput.trim() !== recoveryCodeSent) {
-      setError("Código de verificação incorreto.");
-      return;
-    }
     setLoading(true);
     try {
-      const result = await resetLocalPassword(recoveryEmail, recoveryNewPass, recoveryConfirmPass);
+      const result = await completePasswordRecovery(recoveryNewPass, recoveryConfirmPass);
       if (!result.ok) {
         setError(result.error);
         return;
       }
-      setIdentifier(recoveryEmail);
-      setLoginPassword("");
-      setRecoveryCodeSent("");
-      setMode("login");
-      setSuccess("Senha redefinida com sucesso. Faça login com sua nova senha.");
+      setRecoveryNewPass("");
+      setRecoveryConfirmPass("");
+      onClearPasswordRecovery?.();
+      setSuccess("Senha atualizada com sucesso! Inicializando seu terminal...");
+      onAuthenticated();
     } finally {
       setLoading(false);
     }
@@ -183,17 +202,11 @@ export function AuthGateway({
             </div>
           </div>
           <p className="auth-slogan tech">SEU POTENCIAL AINDA NÃO FOI ALCANÇADO</p>
-          <p className="auth-subtitle">Comece sua jornada de evolução.</p>
+          <p className="auth-subtitle">Comece sua jornada de evolução sincronizada.</p>
           <div className="auth-status-row">
             <span className="badge">
-              <span className="signal" /> SISTEMA INICIALIZADO
+              <span className="signal" /> SISTEMA CONECTADO À NUVEM
             </span>
-            {activePeers.length > 0 && (
-              <span className="badge self-badge">
-                {activePeers.length}{" "}
-                {activePeers.length === 1 ? "JOGADOR ATIVO" : "JOGADORES ATIVOS"} NESTE NAVEGADOR
-              </span>
-            )}
           </div>
         </section>
 
@@ -251,23 +264,6 @@ export function AuthGateway({
 
           {mode === "login" && (
             <form onSubmit={handleLoginSubmit} className="operation-form">
-              {registeredAccounts.length === 0 && (
-                <div className="privacy-safe-box">
-                  <span className="tech">// PRIMEIRO ACESSO</span>
-                  <p>
-                    Ainda não há conta cadastrada neste navegador. Crie sua conta para desbloquear o
-                    painel e o chat com nome único.
-                  </p>
-                  <button
-                    type="button"
-                    className="secondary mt-2"
-                    onClick={() => switchMode("register")}
-                  >
-                    Criar minha primeira conta
-                  </button>
-                </div>
-              )}
-
               <label className="field">
                 <span>E-mail ou nome de usuário</span>
                 <input
@@ -329,7 +325,7 @@ export function AuthGateway({
               </div>
 
               <button type="submit" className="cta auth-submit" disabled={loading}>
-                {loading ? "Inicializando acesso..." : "Entrar"}
+                {loading ? "Validando acesso..." : "Entrar"}
               </button>
 
               <p className="auth-switch-hint">
@@ -500,51 +496,8 @@ export function AuthGateway({
 
           {mode === "recovery" && (
             <div className="operation-form">
-              {!recoveryCodeSent ? (
-                <form onSubmit={handleRecoveryRequest} className="operation-form">
-                  <p>
-                    Informe o e-mail cadastrado neste navegador para iniciar a recuperação local da
-                    sua conta.
-                  </p>
-                  <label className="field">
-                    <span>E-mail cadastrado</span>
-                    <input
-                      type="email"
-                      required
-                      value={recoveryEmail}
-                      onChange={(e) => {
-                        setRecoveryEmail(e.target.value);
-                        if (error) setError("");
-                      }}
-                      placeholder="voce@exemplo.com"
-                    />
-                  </label>
-                  <button type="submit" className="cta auth-submit">
-                    Enviar instruções de recuperação
-                  </button>
-                </form>
-              ) : (
+              {passwordRecoveryPending ? (
                 <form onSubmit={handleRecoveryReset} className="operation-form">
-                  <div className="privacy-safe-box">
-                    <span className="tech">
-                      // CÓDIGO DE VERIFICAÇÃO LOCAL ({recoveryAccountName})
-                    </span>
-                    <p>
-                      Como os dados ficam no dispositivo (sem servidor de e-mail externo), use este
-                      código para validar a redefinição:{" "}
-                      <strong className="tech">{recoveryCodeSent}</strong>
-                    </p>
-                  </div>
-                  <label className="field">
-                    <span>Código de verificação</span>
-                    <input
-                      type="text"
-                      required
-                      value={recoveryCodeInput}
-                      onChange={(e) => setRecoveryCodeInput(e.target.value)}
-                      placeholder="6 dígitos"
-                    />
-                  </label>
                   <label className="field">
                     <span>Nova senha</span>
                     <input
@@ -569,6 +522,37 @@ export function AuthGateway({
                     {loading ? "Atualizando..." : "Redefinir senha"}
                   </button>
                 </form>
+              ) : (
+                <form onSubmit={handleRecoveryRequest} className="operation-form">
+                  <p>
+                    Informe o e-mail cadastrado na sua conta para receber um link seguro de
+                    redefinição de senha.
+                  </p>
+                  <label className="field">
+                    <span>E-mail cadastrado</span>
+                    <input
+                      type="email"
+                      required
+                      value={recoveryEmail}
+                      onChange={(e) => {
+                        setRecoveryEmail(e.target.value);
+                        if (error) setError("");
+                      }}
+                      placeholder="voce@exemplo.com"
+                    />
+                  </label>
+                  <button
+                    type="submit"
+                    className="cta auth-submit"
+                    disabled={loading || recoveryEmailSent}
+                  >
+                    {loading
+                      ? "Enviando..."
+                      : recoveryEmailSent
+                        ? "Link enviado"
+                        : "Enviar e-mail de recuperação"}
+                  </button>
+                </form>
               )}
 
               <button type="button" className="secondary" onClick={() => switchMode("login")}>
@@ -586,14 +570,14 @@ export function AuthGateway({
           close={() => setShowTermsModal(false)}
         >
           <p>
-            <strong>Armazenamento no dispositivo:</strong> Suas contas, progresso, missões, hábitos
-            e mensagens ficam salvos localmente neste navegador (localStorage e IndexedDB), sem
-            envio para servidores externos.
+            <strong>Sincronização em nuvem:</strong> Suas contas, progresso, missões, hábitos e
+            mensagens são armazenados com segurança no Supabase com isolamento por usuário (RLS)
+            para permitir acesso e sincronização em tempo real entre dispositivos.
           </p>
           <p>
-            <strong>Identidade única na comunidade:</strong> Cada conta registrada deve possuir um
-            nome de jogador e um @usuário exclusivos. Seu e-mail e credenciais nunca são expostos em
-            perfis públicos ou no ranking.
+            <strong>Identidade única na comunidade:</strong> Cada conta registrada possui nome de
+            jogador e @usuário exclusivos. Seu e-mail e credenciais nunca são expostos em perfis
+            públicos ou no ranking.
           </p>
           <div className="action-row">
             <button

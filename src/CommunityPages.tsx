@@ -200,8 +200,10 @@ export function CommunitySection({
   onValidateIdentity: (
     name: string,
     username: string,
-  ) => { ok: true; cleanName: string; cleanUsername: string } | { ok: false; error: string };
-  onRenameSelf: (name: string, username: string) => void;
+  ) => Promise<
+    { ok: true; cleanName: string; cleanUsername: string } | { ok: false; error: string }
+  >;
+  onRenameSelf: (name: string, username: string) => Promise<void>;
   onSendChatMessage: (channelId: string, text: string) => void;
   onClearChatChannel: (channelId: string) => void;
   onMarkChatRead: () => void;
@@ -433,8 +435,8 @@ export function CommunitySection({
     );
   }, [chatMessages, chatChannelId, blockedIds, blockedList]);
 
-  const activeDmPeer = activePeers.find(
-    (p) => directChannelId(currentUser.username, p.username) === chatChannelId,
+  const activeDmPeer = friendsList.find(
+    (p) => directChannelId(currentUser.id, p.id) === chatChannelId,
   );
 
   function openConfirm(spec: ConfirmState) {
@@ -526,7 +528,11 @@ export function CommunitySection({
   }
 
   function handleOpenDirectChat(player: CommunityPlayer | PublicProfileData) {
-    const channel = directChannelId(currentUser.username, player.username);
+    if (relationOf(player.id) !== "friend") {
+      setStatusMessage(`Adicione ${player.displayName} como amigo para enviar mensagens privadas.`);
+      return;
+    }
+    const channel = directChannelId(currentUser.id, player.id);
     setViewingProfileId(null);
     setChatChannelId(channel);
     setActiveTab("Chat");
@@ -743,19 +749,19 @@ export function CommunitySection({
               >
                 <div className="min-w-0 text-left">
                   <strong># Canal Geral</strong>
-                  <p>Chat aberto no navegador</p>
+                  <p>Chat aberto em tempo real</p>
                 </div>
                 <span className="badge">
-                  {activePeers.filter((p) => p.presence === "Online").length + 1} ONLINE
+                  {activePeers.filter((p) => p.presence !== "Offline").length + 1} ONLINE
                 </span>
               </button>
 
-              <div className="chat-peers-heading tech">JOGADORES NA COMUNIDADE</div>
-              {activePeers.length ? (
-                [...activePeers]
-                  .sort((a, b) => (a.presence === "Online" ? -1 : b.presence === "Online" ? 1 : 0))
+              <div className="chat-peers-heading tech">MENSAGENS DIRETAS (AMIGOS)</div>
+              {friendsList.length ? (
+                [...friendsList]
+                  .sort((a, b) => (a.presence !== "Offline" ? -1 : b.presence !== "Offline" ? 1 : 0))
                   .map((peer) => {
-                    const dmId = directChannelId(currentUser.username, peer.username);
+                    const dmId = directChannelId(currentUser.id, peer.id);
                     return (
                       <button
                         type="button"
@@ -784,8 +790,7 @@ export function CommunitySection({
                   })
               ) : (
                 <p className="empty-state">
-                  Nenhum outro jogador registrado ainda. Crie outra conta ou abra uma segunda aba do
-                  ASCEND para conversar!
+                  Adicione outros jogadores como amigos para iniciar mensagens diretas privadas.
                 </p>
               )}
             </div>
@@ -793,9 +798,9 @@ export function CommunitySection({
             <div className="privacy-safe-box">
               <span className="tech">// IDENTIDADE ÚNICA</span>
               <p>
-                Logado localmente como <strong>{currentUser.displayName}</strong> (
-                <span className="tech">{currentUser.username}</span>). O sistema impede nomes
-                duplicados entre jogadores.
+                Conectado como <strong>{currentUser.displayName}</strong> (
+                <span className="tech">{currentUser.username}</span>). O sistema garante nomes e
+                identificadores únicos entre jogadores.
               </p>
               <button
                 type="button"
@@ -813,7 +818,7 @@ export function CommunitySection({
                 <div className="eyebrow">
                   {activeDmPeer
                     ? `// MENSAGEM DIRETA · ${activeDmPeer.username.toUpperCase()}`
-                    : "// CANAL ABERTO · REDE LOCAL"}
+                    : "// CANAL ABERTO · TEMPO REAL"}
                 </div>
                 <h2>
                   <CIcon name="chat" size={20} />
@@ -838,12 +843,12 @@ export function CommunitySection({
                       openConfirm({
                         title: "Limpar mensagens do canal",
                         kicker: "// HISTÓRICO DE CHAT",
-                        body: "Remover todas as mensagens deste canal do armazenamento local?",
+                        body: "Ocultar as mensagens anteriores deste canal para a sua conta?",
                         confirmLabel: "Limpar canal",
                         danger: true,
                         onConfirm: () => {
                           onClearChatChannel(chatChannelId);
-                          setStatusMessage("Mensagens do canal removidas localmente.");
+                          setStatusMessage("Histórico do canal ocultado para sua conta.");
                         },
                       })
                     }
@@ -1687,8 +1692,8 @@ export function CommunitySection({
           currentName={currentUser.displayName}
           currentUsername={currentUser.username}
           validateIdentity={onValidateIdentity}
-          onSave={(cleanName, cleanUsername) => {
-            onRenameSelf(cleanName, cleanUsername);
+          onSave={async (cleanName, cleanUsername) => {
+            await onRenameSelf(cleanName, cleanUsername);
             setShowRenameModal(false);
             setStatusMessage(`Identidade atualizada para ${cleanName} (${cleanUsername}).`);
           }}
@@ -1732,7 +1737,7 @@ export function CommunitySection({
           onSubmit={(reason, details) => {
             onReportPlayer(reportTarget.id, reason, details);
             setStatusMessage(
-              `Denúncia referente a ${reportTarget.displayName} registrada localmente.`,
+              `Denúncia referente a ${reportTarget.displayName} enviada para moderação.`,
             );
             setReportTarget(null);
           }}
@@ -1755,22 +1760,33 @@ function RenameIdentityModal({
   validateIdentity: (
     name: string,
     username: string,
-  ) => { ok: true; cleanName: string; cleanUsername: string } | { ok: false; error: string };
-  onSave: (cleanName: string, cleanUsername: string) => void;
+  ) => Promise<
+    { ok: true; cleanName: string; cleanUsername: string } | { ok: false; error: string }
+  >;
+  onSave: (cleanName: string, cleanUsername: string) => Promise<void>;
   onClose: () => void;
 }) {
   const [name, setName] = useState(currentName);
   const [username, setUsername] = useState(currentUsername);
+  const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
-  function submit(e: FormEvent<HTMLFormElement>) {
+  async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    const check = validateIdentity(name, username);
-    if (!check.ok) {
-      setError(check.error);
-      return;
+    setSaving(true);
+    setError("");
+    try {
+      const check = await validateIdentity(name, username);
+      if (!check.ok) {
+        setError(check.error);
+        return;
+      }
+      await onSave(check.cleanName, check.cleanUsername);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Não foi possível atualizar o nome.");
+    } finally {
+      setSaving(false);
     }
-    onSave(check.cleanName, check.cleanUsername);
   }
 
   return (
@@ -1808,11 +1824,11 @@ function RenameIdentityModal({
           </p>
         )}
         <div className="action-row">
-          <button type="button" className="secondary" onClick={onClose}>
+          <button type="button" className="secondary" disabled={saving} onClick={onClose}>
             Cancelar
           </button>
-          <button type="submit" className="cta">
-            Salvar nome
+          <button type="submit" className="cta" disabled={saving}>
+            {saving ? "Salvando..." : "Salvar nome"}
           </button>
         </div>
       </form>

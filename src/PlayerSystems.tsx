@@ -25,10 +25,12 @@ export function Focus({
   logs,
   record,
   notify,
+  onFocusStateChange,
 }: {
   logs: FocusLog[];
   record: (x: FocusLog) => void;
   notify: (x: string) => void;
+  onFocusStateChange?: (isFocusing: boolean) => void;
 }) {
   const [mode, setMode] = useState(modes[0]);
   const [category, setCategory] = useState(categories[2]);
@@ -61,6 +63,10 @@ export function Focus({
     }
     reset();
   }
+
+  useEffect(() => {
+    onFocusStateChange?.(start !== null && phase === "Foco");
+  }, [start, phase, onFocusStateChange]);
 
   useEffect(() => {
     if (start === null) return;
@@ -276,7 +282,7 @@ export function Statistics({
   return (
     <>
       <div className="operation-toolbar">
-        <p>Atividade e evolução acumuladas neste dispositivo.</p>
+        <p>Atividade e evolução sincronizadas na sua conta.</p>
         <Switcher
           label="Período das estatísticas"
           items={["Semanal", "Mensal", "Anual"]}
@@ -423,13 +429,15 @@ export type Profile = {
 };
 
 export type StorageOverview = {
-  backend: "indexeddb" | "localstorage" | "default";
+  backend: "supabase" | "indexeddb" | "localstorage" | "default";
+  syncStatus: "connecting" | "connected" | "reconnecting" | "error";
   lastSavedAt: string;
   missionsCount: number;
   goalsCount: number;
   habitsCount: number;
   focusCount: number;
   rewardsCount: number;
+  localMigrationCount?: number;
 };
 
 export function Settings({
@@ -443,6 +451,8 @@ export function Settings({
   onExportBackup,
   onImportBackup,
   onClearAllData,
+  onOpenMigration,
+  onDeleteAccount,
   onReplayOpening,
   onLogout,
 }: {
@@ -453,12 +463,16 @@ export function Settings({
   validateIdentity: (
     name: string,
     username: string,
-  ) => { ok: true; cleanName: string; cleanUsername: string } | { ok: false; error: string };
-  save: (p: Profile) => void;
-  savePrivacy: (next: PrivacySettings) => void;
+  ) => Promise<
+    { ok: true; cleanName: string; cleanUsername: string } | { ok: false; error: string }
+  >;
+  save: (p: Profile) => Promise<void>;
+  savePrivacy: (next: PrivacySettings) => Promise<void>;
   onExportBackup: () => void;
-  onImportBackup: (parsed: Extract<BackupParseResult, { ok: true }>) => void;
+  onImportBackup: (parsed: Extract<BackupParseResult, { ok: true }>) => Promise<void>;
   onClearAllData: () => Promise<void>;
+  onOpenMigration?: () => void;
+  onDeleteAccount?: () => Promise<void>;
   onReplayOpening: () => void;
   onLogout?: () => void;
 }) {
@@ -477,7 +491,10 @@ export function Settings({
     { ok: true }
   > | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [confirmDeleteAccount, setConfirmDeleteAccount] = useState(false);
   const [clearing, setClearing] = useState(false);
+  const [deletingAccount, setDeletingAccount] = useState(false);
+  const [savingPrefs, setSavingPrefs] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -493,25 +510,32 @@ export function Settings({
     setPriv(privacy);
   }, [privacy]);
 
-  function submit(e: FormEvent<HTMLFormElement>) {
+  async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    const check = validateIdentity(name, username);
-    if (!check.ok) {
-      setIdentityError(check.error);
-      return;
-    }
+    setSavingPrefs(true);
     setIdentityError("");
-    setName(check.cleanName);
-    setUsername(check.cleanUsername);
-    save({
-      name: check.cleanName,
-      username: check.cleanUsername,
-      avatar: preview,
-      alerts,
-      reminder,
-      motion,
-    });
-    savePrivacy(priv);
+    try {
+      const check = await validateIdentity(name, username);
+      if (!check.ok) {
+        setIdentityError(check.error);
+        return;
+      }
+      setName(check.cleanName);
+      setUsername(check.cleanUsername);
+      await save({
+        name: check.cleanName,
+        username: check.cleanUsername,
+        avatar: preview,
+        alerts,
+        reminder,
+        motion,
+      });
+      await savePrivacy(priv);
+    } catch (err) {
+      setIdentityError(err instanceof Error ? err.message : "Erro ao salvar preferências.");
+    } finally {
+      setSavingPrefs(false);
+    }
   }
 
   function handleBackupFile(file: File | undefined) {
@@ -731,26 +755,24 @@ export function Settings({
             </label>
           </div>
           <div>
-            <button type="submit" className="cta">
-              Salvar preferências
+            <button type="submit" className="cta" disabled={savingPrefs}>
+              {savingPrefs ? "Sincronizando..." : "Salvar preferências"}
             </button>
           </div>
         </Panel>
       </form>
 
       <Panel
-        title="Armazenamento local e backup"
-        code={`// PERSISTÊNCIA LOCAL · ESQUEMA V${SCHEMA_VERSION}`}
+        title="Sincronização em nuvem e backup"
+        code={`// PERSISTÊNCIA SUPABASE · ESQUEMA V${SCHEMA_VERSION}`}
       >
         <div className="privacy-safe-box">
-          <span className="tech">// AVISO IMPORTANTE DE ARMAZENAMENTO</span>
+          <span className="tech">// SINCRONIZAÇÃO ENTRE DISPOSITIVOS</span>
           <p>
-            Seus dados (missões, objetivos, hábitos, progresso, recompensas, foco e configurações)
-            ficam salvos automaticamente apenas neste navegador e dispositivo (via{" "}
-            <strong className="tech">localStorage</strong> e{" "}
-            <strong className="tech">IndexedDB</strong>). Eles{" "}
-            <strong>não são sincronizados entre diferentes dispositivos</strong>. Use o backup em
-            JSON para transferir ou guardar uma cópia de segurança.
+            Seus dados (missões, objetivos, hábitos, progresso, recompensas, foco, amizades, chat e
+            configurações) são salvos com segurança no <strong className="tech">Supabase</strong> e
+            sincronizados em tempo real entre todos os dispositivos conectados à sua conta. Você
+            também pode exportar ou importar cópias de segurança em JSON.
           </p>
         </div>
 
@@ -758,13 +780,19 @@ export function Settings({
           <div>
             <small>MECANISMO ATIVO</small>
             <strong className="tech">
-              {storageInfo.backend === "indexeddb"
-                ? "IndexedDB + localStorage"
-                : "localStorage (fallback)"}
+              Supabase Cloud (
+              {storageInfo.syncStatus === "connected"
+                ? "Realtime ativo"
+                : storageInfo.syncStatus === "reconnecting"
+                  ? "Reconectando"
+                  : storageInfo.syncStatus === "error"
+                    ? "Offline / erro"
+                    : "Conectando"}
+              )
             </strong>
           </div>
           <div>
-            <small>ÚLTIMO SALVAMENTO</small>
+            <small>ÚLTIMA SINCRONIZAÇÃO</small>
             <strong className="tech">
               {new Date(storageInfo.lastSavedAt).toLocaleString("pt-BR")}
             </strong>
@@ -794,10 +822,26 @@ export function Settings({
                 onChange={(e) => handleBackupFile(e.target.files?.[0])}
               />
             </label>
+            {onOpenMigration && (storageInfo.localMigrationCount ?? 0) > 0 && (
+              <button type="button" className="secondary" onClick={onOpenMigration}>
+                Migrar dados locais ({storageInfo.localMigrationCount})
+              </button>
+            )}
           </div>
-          <button type="button" className="secondary danger" onClick={() => setConfirmReset(true)}>
-            Apagar dados locais
-          </button>
+          <div className="action-row">
+            <button type="button" className="secondary danger" onClick={() => setConfirmReset(true)}>
+              Zerar progresso
+            </button>
+            {onDeleteAccount && (
+              <button
+                type="button"
+                className="secondary danger"
+                onClick={() => setConfirmDeleteAccount(true)}
+              >
+                Excluir conta
+              </button>
+            )}
+          </div>
         </div>
 
         {backupError && (
@@ -818,7 +862,7 @@ export function Settings({
             <strong className="tech">
               {new Date(pendingImport.summary.exportedAt).toLocaleString("pt-BR")}
             </strong>
-            . Deseja substituir os dados atuais deste dispositivo pelos registros abaixo?
+            . Deseja substituir o progresso sincronizado na sua conta pelos registros abaixo?
           </p>
           <div className="flex flex-wrap gap-2">
             <span className="badge">{pendingImport.summary.missions} missões</span>
@@ -839,9 +883,10 @@ export function Settings({
             <button
               type="button"
               className="cta"
-              onClick={() => {
-                onImportBackup(pendingImport);
+              onClick={async () => {
+                const payload = pendingImport;
                 setPendingImport(null);
+                await onImportBackup(payload);
               }}
             >
               Confirmar restauração
@@ -852,14 +897,14 @@ export function Settings({
 
       {confirmReset && (
         <SystemWindow
-          title="Apagar todos os dados locais"
+          title="Zerar progresso da conta"
           kicker="// AÇÃO IRREVERSÍVEL"
           close={() => !clearing && setConfirmReset(false)}
         >
           <p>
             Esta ação apagará permanentemente todas as missões, objetivos, hábitos, progresso de XP,
-            histórico de foco, conquistas e configurações armazenados neste navegador. Exporte um
-            backup JSON antes se quiser guardar uma cópia.
+            histórico de foco, conquistas e resgates da sua conta na nuvem. Exporte um backup JSON
+            antes se quiser guardar uma cópia.
           </p>
           <div className="action-row">
             <button
@@ -885,7 +930,47 @@ export function Settings({
                 }
               }}
             >
-              {clearing ? "Apagando..." : "Sim, apagar tudo"}
+              {clearing ? "Apagando..." : "Sim, zerar progresso"}
+            </button>
+          </div>
+        </SystemWindow>
+      )}
+
+      {confirmDeleteAccount && onDeleteAccount && (
+        <SystemWindow
+          title="Excluir conta permanentemente"
+          kicker="// EXCLUSÃO DE CONTA"
+          close={() => !deletingAccount && setConfirmDeleteAccount(false)}
+        >
+          <p>
+            Sua conta de acesso, perfil, avatar, amizades, mensagens enviadas e todo o progresso na
+            nuvem serão excluídos permanentemente. Esta operação não pode ser desfeita.
+          </p>
+          <div className="action-row">
+            <button
+              type="button"
+              autoFocus
+              className="secondary"
+              disabled={deletingAccount}
+              onClick={() => setConfirmDeleteAccount(false)}
+            >
+              Cancelar
+            </button>
+            <button
+              type="button"
+              className="secondary danger"
+              disabled={deletingAccount}
+              onClick={async () => {
+                setDeletingAccount(true);
+                try {
+                  await onDeleteAccount();
+                } finally {
+                  setDeletingAccount(false);
+                  setConfirmDeleteAccount(false);
+                }
+              }}
+            >
+              {deletingAccount ? "Excluindo conta..." : "Confirmar exclusão"}
             </button>
           </div>
         </SystemWindow>

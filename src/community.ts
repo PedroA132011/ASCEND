@@ -264,7 +264,7 @@ export function initialsOf(name: string): string {
   return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
 }
 
-export function directChannelId(handleA: string, handleB: string): string {
-  const pair = [handleA.toLowerCase(), handleB.toLowerCase()].sort();
+export function directChannelId(userIdA: string, userIdB: string): string {
+  const pair = [userIdA.trim().toLowerCase(), userIdB.trim().toLowerCase()].sort();
   return `dm:${pair[0]}|${pair[1]}`;
 }

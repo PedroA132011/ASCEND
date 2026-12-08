@@ -1,4 +1,5 @@
-import { Component, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Component, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import type { Session } from "@supabase/supabase-js";
 import {
   GoalCard,
   Habits,
@@ -43,73 +44,73 @@ import {
 import { AuthGateway } from "./AuthGateway";
 import { CommunitySection } from "./CommunityPages";
 import {
-  ACCOUNTS_STORAGE_KEY,
-  SOCIAL_GRAPH_KEY,
-  buildCommunityRoster,
-  getSocialForAccount,
-  logoutCurrentSession,
-  mutateSocialGraph,
-  resolveInitialAccountForTab,
-  syncAccountPublicSnapshot,
-  validateAccountIdentity,
-  type SocialEdgeState,
-  type StoredAccount,
-} from "./auth";
-import {
   XP_PER_LEVEL,
   levelFromXp,
   rankFromLevel,
-  type ActivePeer,
   type ChatMessage,
+  type CommunityPlayer,
+  type PlayerPresence,
   type PrivacySettings,
   type PublicAchievement,
   type PublicProfileData,
 } from "./community";
 import {
-  ACTIVE_TABS_KEY,
   SCHEMA_VERSION,
-  SHARED_CHAT_KEY,
-  announceActiveTab,
-  buildBackupPayload,
-  clearAllLocalData,
-  createDefaultCollections,
-  createDefaultMeta,
   getOrCreateTabId,
-  getOtherActivePeers,
-  loadCollectionsAsync,
-  loadMetaSync,
-  loadSharedChatMessages,
-  removeActiveTab,
-  saveCollectionsAsync,
-  saveMetaSync,
-  saveSharedChatMessages,
   type BackupParseResult,
-  type LocalCollections,
-  type LocalMeta,
 } from "./storage";
-
-type AscendNetworkEvent =
-  | { type: "presence"; peer: ActivePeer }
-  | { type: "peer-leave"; tabId: string }
-  | { type: "chat-message"; message: ChatMessage; senderTabId: string }
-  | { type: "chat-clear"; channelId: string; senderTabId: string }
-  | {
-      type: "friend-request";
-      fromTabId: string;
-      fromAccountId: string;
-      fromName: string;
-      toAccountId: string;
-    }
-  | {
-      type: "friend-accept";
-      fromTabId: string;
-      fromAccountId: string;
-      fromName: string;
-      toAccountId: string;
-    }
-  | { type: "friend-decline"; fromTabId: string; toAccountId: string }
-  | { type: "friend-cancel"; fromTabId: string; toAccountId: string }
-  | { type: "friend-remove"; fromTabId: string; toAccountId: string };
+import { supabase } from "./lib/supabase";
+import {
+  deleteCloudAccount,
+  logoutCloudSession,
+  validateRemoteIdentity,
+} from "./services/authService";
+import { clearAvatarCache } from "./services/avatarService";
+import {
+  blockCloudPlayer,
+  buildBackupFromCloud,
+  claimCloudAchievement,
+  clearCloudChatChannel,
+  createCloudNotice,
+  deleteCloudFriendship,
+  deleteCloudGoal,
+  deleteCloudHabit,
+  deleteCloudMission,
+  deleteCloudReward,
+  distributeCloudAttributes,
+  importBackupToCloud,
+  loadCloudAccountState,
+  loadCloudCommunityState,
+  markCloudNoticesRead,
+  recordCloudFocus,
+  redeemCloudReward,
+  reportCloudPlayer,
+  resetCloudProgress,
+  respondCloudFriendRequest,
+  saveCloudGoal,
+  saveCloudHabit,
+  saveCloudMission,
+  saveCloudReward,
+  sendCloudChatMessage,
+  sendCloudFriendRequest,
+  toggleCloudHabit,
+  toggleCloudMission,
+  unblockCloudPlayer,
+  updateCloudProfile,
+  type CloudAccountState,
+  type CloudCommunityState,
+} from "./services/ascendRepository";
+import {
+  startAscendRealtime,
+  type RealtimeController,
+  type SyncConnectionStatus,
+} from "./services/realtimeSync";
+import {
+  cleanupMigratedLocalAccount,
+  executeLocalAccountMigration,
+  inspectLocalMigrationCandidates,
+  type LocalAccountCandidate,
+} from "./services/localMigration";
 
 const paths: Record<string, string> = {
   logo: "M2 20 12 2l10 18-10-5z M7 17l5-8 5 8",
@@ -201,8 +202,8 @@ const descriptions: Record<string, string> = {
   Estatísticas: "Compare seu desempenho em diferentes períodos.",
   Conquistas: "Desbloqueie insígnias, resgate bônus e equipe títulos.",
   Recompensas: "Use os pontos conquistados para celebrar seu progresso.",
-  Comunidade: "Perfil público, ranking local, chat entre jogadores e controles de privacidade.",
-  Configurações: "Personalize seu perfil, privacidade e backup local dos dados.",
+  Comunidade: "Perfil público, rankings em tempo real, amizades e chat entre jogadores.",
+  Configurações: "Personalize seu perfil, privacidade, sincronização e backup dos dados.",
 };
 
 const baseXp = 0;
@@ -211,6 +212,28 @@ const upsert = <T extends { id: string }>(list: T[], item: T) =>
   list.some((x) => x.id === item.id)
     ? list.map((x) => (x.id === item.id ? item : x))
     : [...list, item];
+
+const CLOUD_CACHE_PREFIX = "ascend.cloudCache.v1.";
+
+function readCloudReadCache(userId: string): CloudAccountState | null {
+  try {
+    const raw = localStorage.getItem(`${CLOUD_CACHE_PREFIX}${userId}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as CloudAccountState;
+    if (!parsed || typeof parsed !== "object" || !parsed.profile?.id) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeCloudReadCache(userId: string, state: CloudAccountState): void {
+  try {
+    localStorage.setItem(`${CLOUD_CACHE_PREFIX}${userId}`, JSON.stringify(state));
+  } catch {
+    /* ignore quota */
+  }
+}
 
 class ModuleErrorBoundary extends Component<
   { moduleKey: string; onRecover: () => void; children: ReactNode },
@@ -263,53 +286,64 @@ class ModuleErrorBoundary extends Component<
 
 export default function App() {
   const [selfTabId] = useState(() => getOrCreateTabId());
-  const [activeAccount, setActiveAccount] = useState<StoredAccount | null>(() =>
-    resolveInitialAccountForTab(selfTabId),
-  );
+  const [authReady, setAuthReady] = useState(false);
+  const [session, setSession] = useState<Session | null>(null);
+  const [passwordRecoveryPending, setPasswordRecoveryPending] = useState(false);
   const [loginAwake, setLoginAwake] = useState(false);
-  const [guestPeers, setGuestPeers] = useState<ActivePeer[]>(() => getOtherActivePeers(selfTabId));
 
   useEffect(() => {
-    if (activeAccount) return;
-    const sync = () => setGuestPeers(getOtherActivePeers(selfTabId));
-    sync();
-    const bc =
-      typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("ascend-network") : null;
-    if (bc) {
-      bc.onmessage = (ev) => {
-        const data = ev.data as AscendNetworkEvent;
-        if (!data || typeof data !== "object") return;
-        if (data.type === "presence" && data.peer.tabId !== selfTabId) {
-          setGuestPeers((prev) => [...prev.filter((p) => p.tabId !== data.peer.tabId), data.peer]);
-        } else if (data.type === "peer-leave") {
-          setGuestPeers((prev) => prev.filter((p) => p.tabId !== data.tabId));
-        }
-      };
-    }
-    const onStorage = (e: StorageEvent) => {
-      if (e.key === ACTIVE_TABS_KEY) sync();
-    };
-    const timer = window.setInterval(sync, 2000);
-    window.addEventListener("storage", onStorage);
-    return () => {
-      window.clearInterval(timer);
-      window.removeEventListener("storage", onStorage);
-      bc?.close();
-    };
-  }, [activeAccount, selfTabId]);
+    let active = true;
 
-  if (!activeAccount) {
+    supabase.auth.getSession().then(({ data }) => {
+      if (!active) return;
+      setSession(data.session ?? null);
+      setAuthReady(true);
+    });
+
+    const { data: sub } = supabase.auth.onAuthStateChange((event, nextSession) => {
+      if (!active) return;
+      if (event === "PASSWORD_RECOVERY") {
+        setPasswordRecoveryPending(true);
+      } else if (event === "SIGNED_OUT") {
+        clearAvatarCache();
+        setPasswordRecoveryPending(false);
+        setLoginAwake(false);
+      }
+      setSession(nextSession ?? null);
+      setAuthReady(true);
+    });
+
+    return () => {
+      active = false;
+      sub.subscription.unsubscribe();
+    };
+  }, []);
+
+  if (!authReady) {
+    return (
+      <div className="auth-shell">
+        <main id="conteudo" className="auth-main">
+          <section className="panel auth-card">
+            <div className="eyebrow">ASCEND SYSTEM // CONECTANDO</div>
+            <p className="mt-3">Validando sessão autenticada no Supabase...</p>
+          </section>
+        </main>
+      </div>
+    );
+  }
+
+  if (!session?.user || passwordRecoveryPending) {
     return (
       <AuthGateway
-        activePeers={guestPeers}
-        onAuthenticated={(account) => {
+        passwordRecoveryPending={passwordRecoveryPending}
+        onClearPasswordRecovery={() => setPasswordRecoveryPending(false)}
+        onAuthenticated={() => {
           try {
             sessionStorage.removeItem("ascend-awake");
           } catch {
             /* ignore */
           }
           setLoginAwake(true);
-          setActiveAccount(account);
         }}
       />
     );
@@ -317,72 +351,56 @@ export default function App() {
 
   return (
     <AuthenticatedTerminal
-      key={activeAccount.id}
-      account={activeAccount}
+      key={session.user.id}
+      userId={session.user.id}
+      userEmail={session.user.email ?? ""}
       selfTabId={selfTabId}
       initialAwake={loginAwake}
-      onAccountUpdated={setActiveAccount}
-      onLogout={() => {
-        removeActiveTab(selfTabId);
+      onLogout={async () => {
         try {
-          const bc =
-            typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("ascend-network") : null;
-          bc?.postMessage({ type: "peer-leave", tabId: selfTabId } satisfies AscendNetworkEvent);
-          bc?.close();
           sessionStorage.removeItem("ascend-awake");
         } catch {
           /* ignore */
         }
-        logoutCurrentSession();
-        setLoginAwake(false);
-        setActiveAccount(null);
+        await logoutCloudSession();
       }}
     />
   );
 }
 
 function AuthenticatedTerminal({
-  account,
+  userId,
+  userEmail,
   selfTabId,
   initialAwake,
-  onAccountUpdated,
   onLogout,
 }: {
-  account: StoredAccount;
+  userId: string;
+  userEmail: string;
   selfTabId: string;
   initialAwake: boolean;
-  onAccountUpdated: (next: StoredAccount) => void;
-  onLogout: () => void;
+  onLogout: () => Promise<void>;
 }) {
-  const [initialBoot] = useState(() => {
-    const loaded = loadMetaSync(account.id);
-    return {
-      ...loaded,
-      meta: {
-        ...loaded.meta,
-        onboardingCompleted: true,
-        profile: {
-          ...loaded.meta.profile,
-          name: loaded.hasStoredData ? loaded.meta.profile.name : account.displayName,
-          username: loaded.hasStoredData ? loaded.meta.profile.username : account.username,
-        },
-      },
-    };
+  const [cloudState, setCloudState] = useState<CloudAccountState | null>(() =>
+    readCloudReadCache(userId),
+  );
+  const [communityState, setCommunityState] = useState<CloudCommunityState>({
+    players: [],
+    social: {
+      friendIds: [],
+      incomingRequests: [],
+      outgoingRequests: [],
+      friendshipIdByPeer: {},
+      blockedIds: [],
+      reports: [],
+    },
+    chatMessages: [],
+    channelClears: {},
   });
-  const [meta, setMeta] = useState<LocalMeta>(initialBoot.meta);
-  const [collections, setCollections] = useState<LocalCollections>(() =>
-    createDefaultCollections(),
-  );
-  const [sharedChat, setSharedChat] = useState<ChatMessage[]>(() => loadSharedChatMessages());
-  const [socialState, setSocialState] = useState<SocialEdgeState>(() =>
-    getSocialForAccount(account.id),
-  );
-  const [, setRosterVersion] = useState(0);
-  const [hydrated, setHydrated] = useState(false);
-  const [storageBackend, setStorageBackend] = useState<"indexeddb" | "localstorage" | "default">(
-    "indexeddb",
-  );
-  const [lastSavedAt, setLastSavedAt] = useState<string>(initialBoot.meta.updatedAt);
+  const [presenceMap, setPresenceMap] = useState<Map<string, PlayerPresence>>(() => new Map());
+  const [syncStatus, setSyncStatus] = useState<SyncConnectionStatus>("connecting");
+  const [loadError, setLoadError] = useState("");
+  const [lastSavedAt, setLastSavedAt] = useState<string>(() => new Date().toISOString());
 
   const [page, setPage] = useState("Painel");
   const [notice, setNotice] = useState<SystemNotice | null>(null);
@@ -399,84 +417,225 @@ function AuthenticatedTerminal({
   const [milestones, setMilestones] = useState<Milestone[]>([]);
   const [draft, setDraft] = useState<Record<string, number>>({});
   const [confirmation, setConfirmation] = useState<{ name: string; run: () => void } | null>(null);
-  const [peers, setPeers] = useState<ActivePeer[]>(() => getOtherActivePeers(selfTabId));
   const [unreadChatCount, setUnreadChatCount] = useState(0);
 
+  // Local-to-cloud migration state
+  const [migrationCandidates, setMigrationCandidates] = useState<LocalAccountCandidate[]>([]);
+  const [showMigrationModal, setShowMigrationModal] = useState(false);
+  const [migrationStatus, setMigrationStatus] = useState<{
+    running: boolean;
+    error: string;
+    completedForId?: string;
+    verifiedCounts?: Record<string, number>;
+    migratedAvatar?: boolean;
+    migratedChatCount?: number;
+  }>({ running: false, error: "" });
+
   const reminded = useRef("");
-  const networkRef = useRef<BroadcastChannel | null>(null);
+  const realtimeRef = useRef<RealtimeController | null>(null);
+  const presenceMapRef = useRef(presenceMap);
+  presenceMapRef.current = presenceMap;
+  const pageRef = useRef(page);
+  pageRef.current = page;
+  const cloudStateRef = useRef(cloudState);
+  cloudStateRef.current = cloudState;
+  const communityStateRef = useRef(communityState);
+  communityStateRef.current = communityState;
 
-  const profile: Profile = {
-    ...meta.profile,
-    avatar: collections.avatarData,
-  };
-  const privacy = meta.privacy;
-  const title = meta.title;
-  const missions = collections.missions;
-  const goals = collections.goals;
-  const habits = collections.habits;
-  const rewards = collections.rewards;
-  const focus = collections.focus;
-  const events = collections.events;
-  const redemptions = collections.redemptions;
-  const achievementHistory = collections.achievementHistory;
-  const messages = collections.messages;
-  const communityState = collections.community;
+  const refreshCloudAccount = useCallback(async () => {
+    const fresh = await loadCloudAccountState(userId, userEmail);
+    setCloudState(fresh);
+    writeCloudReadCache(userId, fresh);
+    setLastSavedAt(new Date().toISOString());
+    setLoadError("");
+    return fresh;
+  }, [userId, userEmail]);
 
-  // Hydrate account collections from IndexedDB (with fallback to localStorage) on mount
+  const refreshCommunity = useCallback(
+    async (accountSnapshot?: CloudAccountState | null) => {
+      const current = accountSnapshot ?? cloudStateRef.current;
+      const totalXp = current
+        ? current.missions.reduce((sum, m) => sum + m.xp * m.logs.length, 0)
+        : 0;
+      const lvl = levelFromXp(totalXp);
+      const nextCommunity = await loadCloudCommunityState(
+        userId,
+        presenceMapRef.current,
+        current
+          ? {
+              displayName: current.profile.displayName,
+              username: current.profile.username,
+              level: lvl,
+              rank: rankOf(lvl),
+              accentHue: current.profile.accentHue,
+            }
+          : undefined,
+      );
+      setCommunityState(nextCommunity);
+    },
+    [userId],
+  );
+
+  // Hidratação inicial + verificação de dados locais para migração + Realtime
   useEffect(() => {
     let active = true;
-    loadCollectionsAsync(account.id).then((loaded) => {
-      if (!active) return;
-      const notices = [...loaded.collections.messages];
-      if (initialBoot.recovered || loaded.recovered) {
-        const recoveryNotice = makeNotice(
-          "Dados locais corrompidos foram recuperados com segurança.",
-          "Sistema",
-          {
-            detail: "Os registros inválidos foram descartados sem interromper o terminal.",
-          },
+
+    async function boot() {
+      try {
+        const freshAccount = await refreshCloudAccount();
+        if (!active) return;
+
+        await refreshCommunity(freshAccount);
+        if (!active) return;
+
+        const candidates = await inspectLocalMigrationCandidates(
+          userId,
+          userEmail,
+          freshAccount.profile.username,
         );
-        notices.unshift(recoveryNotice);
-        setNotice(recoveryNotice);
+        if (!active) return;
+        setMigrationCandidates(candidates);
+        if (candidates.some((c) => !c.alreadyMigratedToCurrent)) {
+          setShowMigrationModal(true);
+        }
+      } catch (err) {
+        if (!active) return;
+        setLoadError(
+          err instanceof Error
+            ? err.message
+            : "Não foi possível carregar os dados do Supabase.",
+        );
       }
-      setCollections({ ...loaded.collections, messages: notices.slice(0, 40) });
-      setStorageBackend(loaded.backend);
-      setLastSavedAt(loaded.collections.updatedAt);
-      setHydrated(true);
+    }
+
+    void boot();
+
+    const controller = startAscendRealtime({
+      userId,
+      tabId: selfTabId,
+      onStatusChange: (status) => {
+        if (active) setSyncStatus(status);
+      },
+      onPersonalDataChange: () => {
+        void refreshCloudAccount().catch(() => {
+          if (active) setSyncStatus("error");
+        });
+      },
+      onSocialOrCommunityChange: () => {
+        void refreshCommunity().catch(() => {
+          /* ignore transient refresh failure */
+        });
+      },
+      onChatInsert: (row) => {
+        if (!active) return;
+        const comm = communityStateRef.current;
+        const clearIso = comm.channelClears[row.channel_id];
+        if (clearIso && row.created_at <= clearIso) return;
+        if (comm.social.blockedIds.includes(row.sender_id)) return;
+
+        const currentAccount = cloudStateRef.current;
+        const isSelf = row.sender_id === userId;
+        const peer = comm.players.find((p) => p.id === row.sender_id);
+        const selfXp = currentAccount
+          ? currentAccount.missions.reduce((sum, m) => sum + m.xp * m.logs.length, 0)
+          : 0;
+        const selfLevel = levelFromXp(selfXp);
+
+        const enriched: ChatMessage = {
+          id: row.id,
+          channelId: row.channel_id,
+          senderTabId: row.sender_id,
+          senderAccountId: row.sender_id,
+          senderName: isSelf
+            ? currentAccount?.profile.displayName ?? "Você"
+            : peer?.displayName ?? "Jogador",
+          senderUsername: isSelf
+            ? currentAccount?.profile.username ?? "@jogador"
+            : peer?.username ?? "@jogador",
+          senderRank: isSelf ? rankOf(selfLevel) : peer?.rank ?? "E",
+          senderLevel: isSelf ? selfLevel : peer?.level ?? 1,
+          senderAccent: isSelf
+            ? currentAccount?.profile.accentHue ?? "#37ceff"
+            : peer?.accentHue ?? "#37ceff",
+          text: row.text,
+          sentAt: new Date(row.created_at).getTime(),
+        };
+
+        setCommunityState((prev) => {
+          if (prev.chatMessages.some((m) => m.id === enriched.id)) return prev;
+          return {
+            ...prev,
+            chatMessages: [...prev.chatMessages, enriched].slice(-200),
+          };
+        });
+
+        if (!isSelf && pageRef.current !== "Comunidade") {
+          setUnreadChatCount((n) => n + 1);
+          const item = makeNotice(
+            `Nova mensagem de ${enriched.senderName} no chat.`,
+            "Comunidade",
+          );
+          if (currentAccount?.profile.alerts) setNotice(item);
+        }
+      },
+      onChatDelete: (id) => {
+        if (!active) return;
+        setCommunityState((prev) => ({
+          ...prev,
+          chatMessages: prev.chatMessages.filter((m) => m.id !== id),
+        }));
+      },
+      onPresenceChange: (nextPresence) => {
+        if (!active) return;
+        setPresenceMap(nextPresence);
+        setCommunityState((prev) => ({
+          ...prev,
+          players: prev.players.map((p) => ({
+            ...p,
+            presence: nextPresence.get(p.id) ?? "Offline",
+          })),
+        }));
+      },
     });
+
+    realtimeRef.current = controller;
+
     return () => {
       active = false;
+      realtimeRef.current = null;
+      void controller.cleanup();
     };
-  }, [account.id, initialBoot.recovered]);
+  }, [userId, userEmail, selfTabId, refreshCloudAccount, refreshCommunity]);
 
-  // Persist lightweight meta to localStorage whenever changed (after hydration)
-  useEffect(() => {
-    if (!hydrated) return;
-    saveMetaSync(meta, account.id);
-    setLastSavedAt(new Date().toISOString());
-  }, [meta, hydrated, account.id]);
+  const notify = useCallback(
+    (text: string, group: Group = "Sistema", extra: Partial<SystemNotice> = {}) => {
+      const item = makeNotice(text, group, extra);
+      setCloudState((prev) => {
+        if (!prev) return prev;
+        const next = { ...prev, messages: [item, ...prev.messages].slice(0, 40) };
+        writeCloudReadCache(userId, next);
+        return next;
+      });
+      if (cloudStateRef.current?.profile.alerts ?? true) {
+        setNotice(item);
+      }
+      void createCloudNotice(userId, item).catch(() => {
+        /* ignore non-critical notice persistence failure */
+      });
+    },
+    [userId],
+  );
 
-  // Persist account collections to IndexedDB (with localStorage fallback) whenever changed
-  useEffect(() => {
-    if (!hydrated) return;
-    let cancelled = false;
-    saveCollectionsAsync(collections, account.id).then((backend) => {
-      if (cancelled) return;
-      if (backend !== "failed") setStorageBackend(backend);
-      setLastSavedAt(new Date().toISOString());
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [collections, hydrated, account.id]);
+  const profileReminder = cloudState?.profile.reminder ?? "";
+  const profileAlerts = cloudState?.profile.alerts ?? true;
 
   useEffect(() => {
-    if (!profile.reminder) return;
+    if (!profileReminder) return;
     const check = () => {
       const d = new Date();
       const key = dayKey(d);
       const time = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-      if (time >= profile.reminder && reminded.current !== key) {
+      if (time >= profileReminder && reminded.current !== key) {
         reminded.current = key;
         notify("Lembrete diário: confira suas missões e seus hábitos.", "Lembretes");
       }
@@ -484,54 +643,48 @@ function AuthenticatedTerminal({
     check();
     const timer = window.setInterval(check, 15000);
     return () => window.clearInterval(timer);
-  }, [profile.reminder, profile.alerts]);
+  }, [profileReminder, profileAlerts, notify]);
 
-  function postNetworkEvent(event: AscendNetworkEvent) {
-    try {
-      networkRef.current?.postMessage(event);
-    } catch {
-      /* ignore */
-    }
-  }
+  const currentAccount = cloudState;
+  const missions = currentAccount?.missions ?? [];
+  const goals = currentAccount?.goals ?? [];
+  const habits = currentAccount?.habits ?? [];
+  const rewards = currentAccount?.rewards ?? [];
+  const focus = currentAccount?.focus ?? [];
+  const events = currentAccount?.events ?? [];
+  const redemptions = currentAccount?.redemptions ?? [];
+  const achievementHistory = currentAccount?.achievementHistory ?? {};
+  const messages = currentAccount?.messages ?? [];
 
-  function validateIdentity(name: string, username: string) {
-    const freshPeers = getOtherActivePeers(selfTabId);
-    const mergedPeers = [...peers];
-    for (const fp of freshPeers) {
-      if (!mergedPeers.some((p) => p.tabId === fp.tabId)) mergedPeers.push(fp);
-    }
-    return validateAccountIdentity(account.id, selfTabId, name, username, mergedPeers);
-  }
+  const profile: Profile = currentAccount
+    ? {
+        name: currentAccount.profile.displayName,
+        username: currentAccount.profile.username,
+        avatar: currentAccount.profile.avatarUrl,
+        alerts: currentAccount.profile.alerts,
+        reminder: currentAccount.profile.reminder,
+        motion: currentAccount.profile.motion,
+      }
+    : {
+        name: "Jogador",
+        username: "@jogador",
+        avatar: "",
+        alerts: true,
+        reminder: "",
+        motion: true,
+      };
 
-  function notify(text: string, group: Group = "Sistema", extra: Partial<SystemNotice> = {}) {
-    const item = makeNotice(text, group, extra);
-    setCollections((c) => ({ ...c, messages: [item, ...c.messages].slice(0, 40) }));
-    if (profile.alerts) setNotice(item);
-  }
+  const privacy: PrivacySettings = currentAccount?.profile.privacy ?? {
+    hideFromPublicRankings: false,
+    hideFromDirectory: false,
+    showXpProgress: true,
+    showAchievements: true,
+    showTitles: true,
+    showStats: true,
+    allowFriendRequests: true,
+  };
 
-  function navigate(next: string) {
-    setModal("");
-    if (next !== "Status") setDraft({});
-    setPage(next);
-    window.scrollTo(0, 0);
-  }
-
-  function updateProfile(nextProfile: Profile) {
-    const { avatar, name, username, ...rest } = nextProfile;
-    setMeta((m) => ({
-      ...m,
-      onboardingCompleted: true,
-      profile: { ...rest, name, username },
-    }));
-    setCollections((c) => ({ ...c, avatarData: avatar }));
-    if (account.displayName !== name || account.username !== username) {
-      onAccountUpdated({ ...account, displayName: name, username });
-    }
-  }
-
-  function updatePrivacy(nextPrivacy: PrivacySettings) {
-    setMeta((m) => ({ ...m, privacy: nextPrivacy }));
-  }
+  const title = currentAccount?.profile.equippedTitle ?? "Iniciante";
 
   const now = new Date();
   const today = dayKey(now);
@@ -606,59 +759,197 @@ function AuthenticatedTerminal({
     achievements.reduce((sum, a) => sum + (achievementHistory[a.id] ? a.reward : 0), 0) -
     redemptions.reduce((sum, x) => sum + x.cost, 0);
 
-  function toggleMission(m: Mission) {
-    const done = isDone(m, now);
-    const logs = done
-      ? m.logs.filter(
-          (d) =>
-            m.repeat && (m.period === "Diária" ? d !== today : d < weekStart(now) || d > today),
-        )
-      : [...m.logs, today];
-    setCollections((c) => ({ ...c, missions: upsert(c.missions, { ...m, logs }) }));
-    if (done) {
-      notify(`${m.name}: conclusão desfeita.`, "Missões");
-      return;
-    }
-    notify("Missão concluída", "Missões", { detail: m.name, xp: m.xp, points: m.points });
-    const next = levelFromXp(xp + m.xp);
-    const newRank = rankOf(next);
-    if (next > level) {
-      const reward = (next - level) * 2;
-      const awards: Milestone[] = [
-        { kind: "level", from: String(level), to: String(next), reward },
-      ];
-      const progNotice = makeNotice(`Nível ${next} alcançado`, "Progressão", {
-        detail: `Nível ${level} → ${next} · +${reward} pontos de atributo.`,
-      });
-      const extraNotices = [progNotice];
-      if (newRank !== rank) {
-        awards.push({ kind: "rank", from: rank, to: newRank, reward: 0 });
-        extraNotices.unshift(
-          makeNotice(`Rank ${newRank} alcançado`, "Progressão", {
-            detail: `Rank ${rank} → ${newRank}`,
-          }),
-        );
-      }
-      setCollections((c) => ({
-        ...c,
-        messages: [...extraNotices, ...c.messages].slice(0, 40),
+  const communityPlayers: CommunityPlayer[] = useMemo(
+    () =>
+      communityState.players.map((p) => ({
+        ...p,
+        presence: presenceMap.get(p.id) ?? p.presence ?? "Offline",
+      })),
+    [communityState.players, presenceMap],
+  );
+
+  const publicAchievements: PublicAchievement[] = achievements
+    .filter((a) => Boolean(achievementHistory[a.id]))
+    .map((a) => ({
+      id: a.id,
+      name: a.name,
+      description: a.description,
+      title: a.title,
+      unlockedAt: achievementHistory[a.id],
+    }));
+
+  const publicTitles = Array.from(new Set([title, ...publicAchievements.map((a) => a.title)]));
+  const longestStreak = Math.max(0, ...habits.map((h) => habitStreak(h)));
+  const weekXp = missions.reduce(
+    (sum, m) => sum + m.logs.filter((d) => d >= weekStart(now) && d <= today).length * m.xp,
+    0,
+  );
+  const monthStart = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-01`;
+  const monthXp = missions.reduce(
+    (sum, m) => sum + m.logs.filter((d) => d >= monthStart && d <= today).length * m.xp,
+    0,
+  );
+
+  const currentUserPublic: PublicProfileData = {
+    id: userId,
+    isSelf: true,
+    username: profile.username,
+    displayName: profile.name,
+    avatar: profile.avatar || undefined,
+    accentHue: currentAccount?.profile.accentHue || "#37ceff",
+    totalXp: xp,
+    weeklyXp: weekXp,
+    monthlyXp: monthXp,
+    level,
+    rank,
+    equippedTitle: title,
+    titles: publicTitles,
+    achievements: publicAchievements,
+    stats: {
+      missionsCompleted: total,
+      focusMinutes,
+      longestStreak,
+      activeDays: Math.max(
+        total > 0 || focus.length > 0 ? 1 : 0,
+        new Set([
+          ...missions.flatMap((m) => m.logs),
+          ...habits.flatMap((h) => h.logs),
+          ...focus.map((f) => f.date),
+        ]).size,
+      ),
+      memberSince: currentAccount?.profile.firstSeenAt ?? today,
+    },
+    presence: presenceMap.get(userId) ?? "Online",
+    privacy: {
+      showXpProgress: privacy.showXpProgress,
+      showAchievements: privacy.showAchievements,
+      showTitles: privacy.showTitles,
+      showStats: privacy.showStats,
+      allowFriendRequests: privacy.allowFriendRequests,
+    },
+  };
+
+  function commitLocalState(updater: (prev: CloudAccountState) => CloudAccountState) {
+    setCloudState((prev) => {
+      if (!prev) return prev;
+      const next = updater(prev);
+      writeCloudReadCache(userId, next);
+      return next;
+    });
+    setLastSavedAt(new Date().toISOString());
+  }
+
+  function navigate(next: string) {
+    setModal("");
+    if (next !== "Status") setDraft({});
+    setPage(next);
+    window.scrollTo(0, 0);
+  }
+
+  async function updateProfile(nextProfile: Profile) {
+    if (!currentAccount) return;
+    const { avatarPath, avatarUrl } = await updateCloudProfile(userId, {
+      displayName: nextProfile.name,
+      username: nextProfile.username,
+      avatarInput:
+        nextProfile.avatar === currentAccount.profile.avatarUrl ? undefined : nextProfile.avatar,
+      currentAvatarPath: currentAccount.profile.avatarPath,
+      alerts: nextProfile.alerts,
+      reminder: nextProfile.reminder,
+      motion: nextProfile.motion,
+    });
+    commitLocalState((prev) => ({
+      ...prev,
+      profile: {
+        ...prev.profile,
+        displayName: nextProfile.name,
+        username: nextProfile.username,
+        avatarPath,
+        avatarUrl,
+        alerts: nextProfile.alerts,
+        reminder: nextProfile.reminder,
+        motion: nextProfile.motion,
+      },
+    }));
+  }
+
+  async function updatePrivacy(nextPrivacy: PrivacySettings) {
+    await updateCloudProfile(userId, { privacy: nextPrivacy });
+    commitLocalState((prev) => ({
+      ...prev,
+      profile: {
+        ...prev.profile,
+        privacy: nextPrivacy,
+      },
+    }));
+  }
+
+  async function toggleMission(m: Mission) {
+    const wasDone = isDone(m, now);
+    try {
+      const updated = await toggleCloudMission(m.id, today);
+      commitLocalState((prev) => ({
+        ...prev,
+        missions: upsert(prev.missions, updated),
       }));
-      setMilestones((xs) => [...xs, ...awards]);
+
+      if (wasDone) {
+        notify(`${m.name}: conclusão desfeita.`, "Missões");
+        return;
+      }
+
+      notify("Missão concluída", "Missões", { detail: m.name, xp: m.xp, points: m.points });
+      const nextLevel = levelFromXp(xp + m.xp);
+      const newRank = rankOf(nextLevel);
+      if (nextLevel > level) {
+        const reward = (nextLevel - level) * 2;
+        const awards: Milestone[] = [
+          { kind: "level", from: String(level), to: String(nextLevel), reward },
+        ];
+        const progNotice = makeNotice(`Nível ${nextLevel} alcançado`, "Progressão", {
+          detail: `Nível ${level} → ${nextLevel} · +${reward} pontos de atributo.`,
+        });
+        void createCloudNotice(userId, progNotice);
+        if (newRank !== rank) {
+          awards.push({ kind: "rank", from: rank, to: newRank, reward: 0 });
+          void createCloudNotice(
+            userId,
+            makeNotice(`Rank ${newRank} alcançado`, "Progressão", {
+              detail: `Rank ${rank} → ${newRank}`,
+            }),
+          );
+        }
+        setMilestones((xs) => [...xs, ...awards]);
+      }
+    } catch (err) {
+      notify(
+        err instanceof Error ? err.message : "Erro ao sincronizar conclusão da missão.",
+        "Sistema",
+      );
     }
   }
 
-  function toggleHabit(h: Habit, key: string) {
-    const done = h.logs.includes(key);
-    const updated: Habit = {
-      ...h,
-      logs: done ? h.logs.filter((d) => d !== key) : [...h.logs, key],
-    };
-    setCollections((c) => ({ ...c, habits: upsert(c.habits, updated) }));
-    notify(done ? "Registro de hábito removido." : "Hábito registrado.");
+  async function toggleHabit(h: Habit, key: string) {
+    const wasDone = h.logs.includes(key);
+    try {
+      const updated = await toggleCloudHabit(h.id, key);
+      commitLocalState((prev) => ({
+        ...prev,
+        habits: upsert(prev.habits, updated),
+      }));
+      notify(wasDone ? "Registro de hábito removido." : "Hábito registrado.");
+    } catch (err) {
+      notify(
+        err instanceof Error ? err.message : "Erro ao sincronizar registro de hábito.",
+        "Sistema",
+      );
+    }
   }
 
   function handleExportBackup() {
-    const json = buildBackupPayload(meta, collections);
+    if (!currentAccount) return;
+    const backup = buildBackupFromCloud(currentAccount);
+    const json = JSON.stringify(backup, null, 2);
     const blob = new Blob([json], { type: "application/json;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
@@ -673,53 +964,48 @@ function AuthenticatedTerminal({
     });
   }
 
-  function handleImportBackup(parsed: Extract<BackupParseResult, { ok: true }>) {
-    const identityCheck = validateIdentity(parsed.meta.profile.name, parsed.meta.profile.username);
-    const nextName = identityCheck.ok ? identityCheck.cleanName : profile.name;
-    const nextUsername = identityCheck.ok ? identityCheck.cleanUsername : profile.username;
-    const nextMeta: LocalMeta = {
-      ...parsed.meta,
-      onboardingCompleted: true,
-      profile: {
-        ...parsed.meta.profile,
-        name: nextName,
-        username: nextUsername,
-      },
-    };
-    setMeta(nextMeta);
-    setCollections(parsed.collections);
-    saveMetaSync(nextMeta, account.id);
-    saveCollectionsAsync(parsed.collections, account.id);
-    notify("Backup restaurado com sucesso.", "Sistema", {
-      detail: `${parsed.summary.missions} missões e ${parsed.summary.habits} hábitos carregados.`,
-    });
+  async function handleImportBackup(parsed: Extract<BackupParseResult, { ok: true }>) {
+    try {
+      await importBackupToCloud(
+        { meta: parsed.meta, collections: parsed.collections },
+        "replace",
+      );
+      if (parsed.collections.avatarData) {
+        await updateCloudProfile(userId, {
+          avatarInput: parsed.collections.avatarData,
+          currentAvatarPath: currentAccount?.profile.avatarPath,
+        });
+      }
+      await refreshCloudAccount();
+      notify("Backup restaurado e sincronizado na nuvem.", "Sistema", {
+        detail: `${parsed.summary.missions} missões e ${parsed.summary.habits} hábitos carregados.`,
+      });
+    } catch (err) {
+      notify(
+        err instanceof Error ? err.message : "Não foi possível restaurar o backup.",
+        "Sistema",
+      );
+    }
   }
 
   async function handleClearAllData() {
-    await clearAllLocalData(account.id);
-    const baseMeta = createDefaultMeta();
-    const freshMeta: LocalMeta = {
-      ...baseMeta,
-      onboardingCompleted: true,
-      profile: {
-        ...baseMeta.profile,
-        name: profile.name,
-        username: profile.username,
-      },
-    };
-    const freshCollections = createDefaultCollections();
-    setMeta(freshMeta);
-    setCollections(freshCollections);
-    setDraft({});
-    setMilestones([]);
-    setPage("Painel");
-    saveMetaSync(freshMeta, account.id);
-    await saveCollectionsAsync(freshCollections, account.id);
-    notify("Todos os dados de progresso desta conta foram apagados.", "Sistema");
+    try {
+      await resetCloudProgress();
+      await refreshCloudAccount();
+      setDraft({});
+      setMilestones([]);
+      setPage("Painel");
+      notify("Todos os dados de progresso desta conta foram zerados.", "Sistema");
+    } catch (err) {
+      notify(
+        err instanceof Error ? err.message : "Não foi possível zerar os dados na nuvem.",
+        "Sistema",
+      );
+    }
   }
 
-  function handleRenameSelf(cleanName: string, cleanUsername: string) {
-    updateProfile({
+  async function handleRenameSelf(cleanName: string, cleanUsername: string) {
+    await updateProfile({
       ...profile,
       name: cleanName,
       username: cleanUsername,
@@ -731,35 +1017,49 @@ function AuthenticatedTerminal({
     setUnreadChatCount((n) => (n === 0 ? n : 0));
   }, []);
 
-  function handleSendChatMessage(channelId: string, text: string) {
-    const msg: ChatMessage = {
-      id: uid(),
-      channelId,
-      senderTabId: selfTabId,
-      senderAccountId: account.id,
-      senderName: profile.name,
-      senderUsername: profile.username,
-      senderRank: rank,
-      senderLevel: level,
-      senderAccent: account.publicProfile.accentHue || "#37ceff",
-      text,
-      sentAt: Date.now(),
-    };
-    setSharedChat((prev) => {
-      const next = [...prev, msg].slice(-200);
-      saveSharedChatMessages(next);
-      return next;
-    });
-    postNetworkEvent({ type: "chat-message", message: msg, senderTabId: selfTabId });
+  async function handleSendChatMessage(channelId: string, text: string) {
+    try {
+      const inserted = await sendCloudChatMessage(userId, channelId, text);
+      const enriched: ChatMessage = {
+        id: inserted.id,
+        channelId: inserted.channel_id,
+        senderTabId: userId,
+        senderAccountId: userId,
+        senderName: profile.name,
+        senderUsername: profile.username,
+        senderRank: rank,
+        senderLevel: level,
+        senderAccent: currentAccount?.profile.accentHue || "#37ceff",
+        text: inserted.text,
+        sentAt: new Date(inserted.created_at).getTime(),
+      };
+      setCommunityState((prev) =>
+        prev.chatMessages.some((m) => m.id === enriched.id)
+          ? prev
+          : { ...prev, chatMessages: [...prev.chatMessages, enriched].slice(-200) },
+      );
+    } catch (err) {
+      notify(
+        err instanceof Error ? err.message : "Não foi possível enviar a mensagem.",
+        "Comunidade",
+      );
+    }
   }
 
-  function handleClearChatChannel(channelId: string) {
-    setSharedChat((prev) => {
-      const next = prev.filter((m) => m.channelId !== channelId);
-      saveSharedChatMessages(next);
-      return next;
-    });
-    postNetworkEvent({ type: "chat-clear", channelId, senderTabId: selfTabId });
+  async function handleClearChatChannel(channelId: string) {
+    try {
+      const clearedIso = await clearCloudChatChannel(userId, channelId);
+      setCommunityState((prev) => ({
+        ...prev,
+        channelClears: { ...prev.channelClears, [channelId]: clearedIso },
+        chatMessages: prev.chatMessages.filter((m) => m.channelId !== channelId),
+      }));
+    } catch (err) {
+      notify(
+        err instanceof Error ? err.message : "Não foi possível limpar o histórico do canal.",
+        "Comunidade",
+      );
+    }
   }
 
   const checkButton = (name: string, active: boolean, action: () => void) => (
@@ -796,7 +1096,9 @@ function AuthenticatedTerminal({
         <img
           src={profile.avatar}
           alt=""
-          onError={() => updateProfile({ ...profile, avatar: "" })}
+          onError={() => {
+            void updateProfile({ ...profile, avatar: "" }).catch(() => {});
+          }}
         />
       ) : (
         !image && <Icon name="user" />
@@ -806,7 +1108,7 @@ function AuthenticatedTerminal({
 
   const playerPanel = (
     <section className="hero player-panel">
-      {image && <img src="/ascend.png" alt="" onError={() => setImage(false)} />}
+      {image && <img src={`${import.meta.env.BASE_URL}ascend.png`} alt="" onError={() => setImage(false)} />}
       <div className="hero-copy">
         <div className="eyebrow">01 // PERFIL DO JOGADOR</div>
         <div className="flex items-center gap-3">
@@ -834,7 +1136,7 @@ function AuthenticatedTerminal({
           />
         </div>
       </div>
-      <span className="hero-id">LOCAL // V{SCHEMA_VERSION}</span>
+      <span className="hero-id">CLOUD // V{SCHEMA_VERSION}</span>
     </section>
   );
 
@@ -882,7 +1184,9 @@ function AuthenticatedTerminal({
               </p>
             </div>
             <span className="reward">+{m.xp} XP</span>
-            {checkButton(m.name, isDone(m), () => toggleMission(m))}
+            {checkButton(m.name, isDone(m), () => {
+              void toggleMission(m);
+            })}
           </div>
         ))}
         {!daily.length && (
@@ -910,7 +1214,9 @@ function AuthenticatedTerminal({
       <div className="mt-4 grid gap-2">
         {todayHabits.slice(0, 4).map((h) => (
           <div className="quest" key={h.id}>
-            {checkButton(h.name, h.logs.includes(today), () => toggleHabit(h, today))}
+            {checkButton(h.name, h.logs.includes(today), () => {
+              void toggleHabit(h, today);
+            })}
             <div className="grow">
               <strong>{h.name}</strong>
               <p>{h.time}</p>
@@ -1057,247 +1363,8 @@ function AuthenticatedTerminal({
     </section>
   );
 
-  const publicAchievements: PublicAchievement[] = achievements
-    .filter((a) => Boolean(achievementHistory[a.id]))
-    .map((a) => ({
-      id: a.id,
-      name: a.name,
-      description: a.description,
-      title: a.title,
-      unlockedAt: achievementHistory[a.id],
-    }));
-
-  const publicTitles = Array.from(new Set([title, ...publicAchievements.map((a) => a.title)]));
-  const longestStreak = Math.max(0, ...habits.map((h) => habitStreak(h)));
-  const weekXp = missions.reduce(
-    (sum, m) => sum + m.logs.filter((d) => d >= weekStart(now) && d <= today).length * m.xp,
-    0,
-  );
-  const monthStart = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-01`;
-  const monthXp = missions.reduce(
-    (sum, m) => sum + m.logs.filter((d) => d >= monthStart && d <= today).length * m.xp,
-    0,
-  );
-
-  const currentUserPublic: PublicProfileData = {
-    id: account.id,
-    isSelf: true,
-    username: profile.username,
-    displayName: profile.name,
-    avatar: profile.avatar || undefined,
-    accentHue: account.publicProfile.accentHue || "#37ceff",
-    totalXp: xp,
-    weeklyXp: weekXp,
-    monthlyXp: monthXp,
-    level,
-    rank,
-    equippedTitle: title,
-    titles: publicTitles,
-    achievements: publicAchievements,
-    stats: {
-      missionsCompleted: total,
-      focusMinutes,
-      longestStreak,
-      activeDays: Math.max(
-        total > 0 || focus.length > 0 ? 1 : 0,
-        new Set([
-          ...missions.flatMap((m) => m.logs),
-          ...habits.flatMap((h) => h.logs),
-          ...focus.map((f) => f.date),
-        ]).size,
-      ),
-      memberSince: meta.firstSeenAt,
-    },
-    presence: "Online",
-    privacy: {
-      showXpProgress: privacy.showXpProgress,
-      showAchievements: privacy.showAchievements,
-      showTitles: privacy.showTitles,
-      showStats: privacy.showStats,
-      allowFriendRequests: privacy.allowFriendRequests,
-    },
-  };
-
-  const currentPeer: ActivePeer = {
-    tabId: selfTabId,
-    accountId: account.id,
-    displayName: profile.name,
-    username: profile.username,
-    avatar: profile.avatar || undefined,
-    accentHue: account.publicProfile.accentHue || "#37ceff",
-    totalXp: xp,
-    weeklyXp: weekXp,
-    monthlyXp: monthXp,
-    level,
-    rank,
-    equippedTitle: title,
-    titles: publicTitles,
-    achievements: publicAchievements,
-    stats: currentUserPublic.stats,
-    privacy: currentUserPublic.privacy,
-    lastSeen: Date.now(),
-  };
-
-  const currentPeerRef = useRef(currentPeer);
-  currentPeerRef.current = currentPeer;
-  const pageRef = useRef(page);
-  pageRef.current = page;
-  const blockedIdsRef = useRef(communityState.blockedIds);
-  blockedIdsRef.current = communityState.blockedIds;
-  const allowRequestsRef = useRef(privacy.allowFriendRequests);
-  allowRequestsRef.current = privacy.allowFriendRequests;
-  const alertsRef = useRef(profile.alerts);
-  alertsRef.current = profile.alerts;
-
-  useEffect(() => {
-    if (!hydrated) return;
-    syncAccountPublicSnapshot(account.id, {
-      displayName: profile.name,
-      username: profile.username,
-      privacy,
-      snapshot: {
-        avatar: profile.avatar || undefined,
-        totalXp: xp,
-        weeklyXp: weekXp,
-        monthlyXp: monthXp,
-        level,
-        rank,
-        equippedTitle: title,
-        titles: publicTitles,
-        achievements: publicAchievements,
-        stats: currentUserPublic.stats,
-      },
-    });
-    announceActiveTab(currentPeerRef.current);
-    postNetworkEvent({ type: "presence", peer: currentPeerRef.current });
-  }, [
-    hydrated,
-    account.id,
-    selfTabId,
-    profile.name,
-    profile.username,
-    profile.avatar,
-    xp,
-    weekXp,
-    monthXp,
-    level,
-    rank,
-    title,
-    privacy,
-    publicTitles.length,
-    publicAchievements.length,
-  ]);
-
-  useEffect(() => {
-    const bc =
-      typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("ascend-network") : null;
-    networkRef.current = bc;
-
-    const pushRemoteNotice = (text: string, group: Group = "Comunidade") => {
-      const item = makeNotice(text, group);
-      setCollections((c) => ({ ...c, messages: [item, ...c.messages].slice(0, 40) }));
-      if (alertsRef.current) setNotice(item);
-    };
-
-    const handleEvent = (data: AscendNetworkEvent) => {
-      if (!data || typeof data !== "object") return;
-      if (data.type === "presence") {
-        if (data.peer.tabId === selfTabId) return;
-        setPeers((prev) => [...prev.filter((p) => p.tabId !== data.peer.tabId), data.peer]);
-        return;
-      }
-      if (data.type === "peer-leave") {
-        if (data.tabId === selfTabId) return;
-        setPeers((prev) => prev.filter((p) => p.tabId !== data.tabId));
-        return;
-      }
-      if (data.type === "chat-message") {
-        if (data.senderTabId === selfTabId) return;
-        const senderKey = data.message.senderAccountId ?? data.senderTabId;
-        if (blockedIdsRef.current.includes(senderKey)) return;
-        setSharedChat((prev) => {
-          if (prev.some((m) => m.id === data.message.id)) return prev;
-          return [...prev, data.message].slice(-200);
-        });
-        setUnreadChatCount((n) => n + 1);
-        if (pageRef.current !== "Comunidade") {
-          pushRemoteNotice(`Nova mensagem de ${data.message.senderName} no chat.`);
-        }
-        return;
-      }
-      if (data.type === "chat-clear") {
-        if (data.senderTabId === selfTabId) return;
-        setSharedChat((prev) => prev.filter((m) => m.channelId !== data.channelId));
-        return;
-      }
-      if (data.type === "friend-request" && data.toAccountId === account.id) {
-        if (blockedIdsRef.current.includes(data.fromAccountId) || !allowRequestsRef.current) return;
-        setSocialState(getSocialForAccount(account.id));
-        pushRemoteNotice(`${data.fromName} enviou uma solicitação de amizade.`);
-        return;
-      }
-      if (data.type === "friend-accept" && data.toAccountId === account.id) {
-        setSocialState(getSocialForAccount(account.id));
-        pushRemoteNotice(`${data.fromName} aceitou sua solicitação de amizade.`);
-        return;
-      }
-      if (
-        (data.type === "friend-decline" ||
-          data.type === "friend-cancel" ||
-          data.type === "friend-remove") &&
-        data.toAccountId === account.id
-      ) {
-        setSocialState(getSocialForAccount(account.id));
-      }
-    };
-
-    if (bc) {
-      bc.onmessage = (ev) => handleEvent(ev.data as AscendNetworkEvent);
-    }
-
-    const syncPeers = () => {
-      announceActiveTab(currentPeerRef.current);
-      setPeers(getOtherActivePeers(selfTabId));
-    };
-
-    syncPeers();
-    bc?.postMessage({ type: "presence", peer: currentPeerRef.current });
-
-    const interval = window.setInterval(syncPeers, 2000);
-    const onStorage = (e: StorageEvent) => {
-      if (e.key === ACTIVE_TABS_KEY) {
-        setPeers(getOtherActivePeers(selfTabId));
-      } else if (e.key === ACCOUNTS_STORAGE_KEY) {
-        setRosterVersion((v) => v + 1);
-      } else if (e.key === SHARED_CHAT_KEY) {
-        setSharedChat(loadSharedChatMessages());
-      } else if (e.key === SOCIAL_GRAPH_KEY) {
-        setSocialState(getSocialForAccount(account.id));
-      }
-    };
-    const onUnload = () => {
-      removeActiveTab(selfTabId);
-      bc?.postMessage({ type: "peer-leave", tabId: selfTabId });
-    };
-
-    window.addEventListener("storage", onStorage);
-    window.addEventListener("beforeunload", onUnload);
-    window.addEventListener("pagehide", onUnload);
-
-    return () => {
-      window.clearInterval(interval);
-      window.removeEventListener("storage", onStorage);
-      window.removeEventListener("beforeunload", onUnload);
-      window.removeEventListener("pagehide", onUnload);
-      bc?.close();
-      networkRef.current = null;
-    };
-  }, [selfTabId, account.id]);
-
-  const communityPlayers = buildCommunityRoster(account.id, peers);
-
   const unread = messages.filter((x) => !x.read).length;
-  const communityBadgeCount = unreadChatCount + socialState.incomingRequests.length;
+  const communityBadgeCount = unreadChatCount + communityState.social.incomingRequests.length;
 
   const navigation = (
     <nav aria-label="Terminal do sistema">
@@ -1318,13 +1385,37 @@ function AuthenticatedTerminal({
     </nav>
   );
 
-  const mark = (id?: string) =>
-    setCollections((c) => ({
-      ...c,
-      messages: c.messages.map((x) => (!id || x.id === id ? { ...x, read: true } : x)),
+  const mark = (id?: string) => {
+    commitLocalState((prev) => ({
+      ...prev,
+      messages: prev.messages.map((x) => (!id || x.id === id ? { ...x, read: true } : x)),
     }));
+    void markCloudNoticesRead(userId, id).catch(() => {});
+  };
 
   const requestRemoval = (name: string, run: () => void) => setConfirmation({ name, run });
+
+  const syncLabel =
+    syncStatus === "connected"
+      ? `SINCRONIZADO · ${profile.username.toUpperCase()}`
+      : syncStatus === "reconnecting"
+        ? "RECONECTANDO..."
+        : syncStatus === "error"
+          ? "ERRO DE SINCRONIZAÇÃO"
+          : "CONECTANDO...";
+
+  if (!currentAccount && !loadError) {
+    return (
+      <div className="auth-shell">
+        <main id="conteudo" className="auth-main">
+          <section className="panel auth-card">
+            <div className="eyebrow">ASCEND SYSTEM // CARREGANDO DADOS</div>
+            <p className="mt-3">Sincronizando perfil, missões e histórico da sua conta...</p>
+          </section>
+        </main>
+      </div>
+    );
+  }
 
   return (
     <div className={`shell ${profile.motion ? "" : "motion-off"}`}>
@@ -1340,8 +1431,14 @@ function AuthenticatedTerminal({
         {navigation}
         <div className="sidebar-bottom">
           <span className="signal" /> SESSÃO ATIVA · {profile.username.toUpperCase()}
-          <div>VERSÃO 01.04</div>
-          <button type="button" className="secondary logout-btn" onClick={onLogout}>
+          <div>VERSÃO 02.00 · CLOUD</div>
+          <button
+            type="button"
+            className="secondary logout-btn"
+            onClick={() => {
+              void onLogout();
+            }}
+          >
             Sair da conta
           </button>
         </div>
@@ -1399,6 +1496,45 @@ function AuthenticatedTerminal({
         </header>
 
         <main id="conteudo">
+          {loadError && (
+            <div className="panel operation-panel mb-4" role="alert">
+              <div className="eyebrow">// FALHA DE SINCRONIZAÇÃO</div>
+              <p>{loadError}</p>
+              <div className="action-row">
+                <button
+                  type="button"
+                  className="cta"
+                  onClick={() => {
+                    void refreshCloudAccount()
+                      .then((acc) => refreshCommunity(acc))
+                      .catch(() => {});
+                  }}
+                >
+                  Tentar reconectar
+                </button>
+              </div>
+            </div>
+          )}
+
+          {migrationCandidates.some((c) => !c.alreadyMigratedToCurrent) && !showMigrationModal && (
+            <div className="panel status-banner mb-4" role="status">
+              <div className="grow min-w-0">
+                <span className="tech">// DADOS LOCAIS DETECTADOS NESTE NAVEGADOR</span>
+                <p>
+                  Encontramos registros locais anteriores. Você pode importá-los com segurança para
+                  sua conta na nuvem sem sobrescrever alterações mais recentes.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="cta"
+                onClick={() => setShowMigrationModal(true)}
+              >
+                Revisar migração
+              </button>
+            </div>
+          )}
+
           <div className="mb-5 flex flex-wrap items-end justify-between gap-2">
             <div>
               <div className="eyebrow"> // TERMINAL DO JOGADOR</div>
@@ -1407,7 +1543,7 @@ function AuthenticatedTerminal({
             </div>
             {page === "Painel" && (
               <div className="badge">
-                <span className="signal" /> SESSÃO CONECTADA · {profile.username.toUpperCase()}
+                <span className="signal" /> {syncLabel}
               </div>
             )}
           </div>
@@ -1432,24 +1568,59 @@ function AuthenticatedTerminal({
             {page === "Missões" && (
               <Missions
                 items={missions}
-                toggle={toggleMission}
+                toggle={(m) => {
+                  void toggleMission(m);
+                }}
                 save={(m) => {
-                  setCollections((c) => ({ ...c, missions: upsert(c.missions, m) }));
-                  notify("Missão salva.", "Missões");
+                  const isNew = !missions.some((x) => x.id === m.id);
+                  void saveCloudMission(userId, m, isNew)
+                    .then((saved) => {
+                      commitLocalState((prev) => ({
+                        ...prev,
+                        missions: upsert(prev.missions, saved),
+                      }));
+                      notify("Missão salva na nuvem.", "Missões");
+                    })
+                    .catch((err) => {
+                      notify(
+                        err instanceof Error ? err.message : "Erro ao salvar missão.",
+                        "Sistema",
+                      );
+                    });
                 }}
                 remove={(id) => {
                   const target = missions.find((x) => x.id === id);
                   if (!target) return;
                   requestRemoval(target.name, () => {
-                    setCollections((c) => ({
-                      ...c,
-                      missions: c.missions.filter((x) => x.id !== id),
-                      goals: c.goals.map((g) => ({
-                        ...g,
-                        links: g.links.filter((x) => x !== id),
-                      })),
-                    }));
-                    notify("Missão removida.", "Missões");
+                    void (async () => {
+                      try {
+                        await deleteCloudMission(userId, id);
+                        const affectedGoals = goals.filter((g) => g.links.includes(id));
+                        await Promise.all(
+                          affectedGoals.map((g) =>
+                            saveCloudGoal(
+                              userId,
+                              { ...g, links: g.links.filter((x) => x !== id) },
+                              false,
+                            ),
+                          ),
+                        );
+                        commitLocalState((prev) => ({
+                          ...prev,
+                          missions: prev.missions.filter((x) => x.id !== id),
+                          goals: prev.goals.map((g) => ({
+                            ...g,
+                            links: g.links.filter((x) => x !== id),
+                          })),
+                        }));
+                        notify("Missão removida.", "Missões");
+                      } catch (err) {
+                        notify(
+                          err instanceof Error ? err.message : "Erro ao remover missão.",
+                          "Sistema",
+                        );
+                      }
+                    })();
                   });
                 }}
               />
@@ -1460,18 +1631,40 @@ function AuthenticatedTerminal({
                 items={goals}
                 missions={missions}
                 save={(g) => {
-                  setCollections((c) => ({ ...c, goals: upsert(c.goals, g) }));
-                  notify("Objetivo salvo.");
+                  const isNew = !goals.some((x) => x.id === g.id);
+                  void saveCloudGoal(userId, g, isNew)
+                    .then((saved) => {
+                      commitLocalState((prev) => ({
+                        ...prev,
+                        goals: upsert(prev.goals, saved),
+                      }));
+                      notify("Objetivo salvo na nuvem.");
+                    })
+                    .catch((err) => {
+                      notify(
+                        err instanceof Error ? err.message : "Erro ao salvar objetivo.",
+                        "Sistema",
+                      );
+                    });
                 }}
                 remove={(id) => {
                   const target = goals.find((x) => x.id === id);
                   if (!target) return;
                   requestRemoval(target.name, () => {
-                    setCollections((c) => ({
-                      ...c,
-                      goals: c.goals.filter((x) => x.id !== id),
-                    }));
-                    notify("Objetivo removido.");
+                    void deleteCloudGoal(userId, id)
+                      .then(() => {
+                        commitLocalState((prev) => ({
+                          ...prev,
+                          goals: prev.goals.filter((x) => x.id !== id),
+                        }));
+                        notify("Objetivo removido.");
+                      })
+                      .catch((err) => {
+                        notify(
+                          err instanceof Error ? err.message : "Erro ao remover objetivo.",
+                          "Sistema",
+                        );
+                      });
                   });
                 }}
               />
@@ -1480,20 +1673,44 @@ function AuthenticatedTerminal({
             {page === "Hábitos" && (
               <Habits
                 items={habits}
-                toggle={toggleHabit}
+                toggle={(h, dateKeyStr) => {
+                  void toggleHabit(h, dateKeyStr);
+                }}
                 save={(h) => {
-                  setCollections((c) => ({ ...c, habits: upsert(c.habits, h) }));
-                  notify("Hábito salvo.");
+                  const isNew = !habits.some((x) => x.id === h.id);
+                  void saveCloudHabit(userId, h, isNew)
+                    .then((saved) => {
+                      commitLocalState((prev) => ({
+                        ...prev,
+                        habits: upsert(prev.habits, saved),
+                      }));
+                      notify("Hábito salvo na nuvem.");
+                    })
+                    .catch((err) => {
+                      notify(
+                        err instanceof Error ? err.message : "Erro ao salvar hábito.",
+                        "Sistema",
+                      );
+                    });
                 }}
                 remove={(id) => {
                   const target = habits.find((x) => x.id === id);
                   if (!target) return;
                   requestRemoval(target.name, () => {
-                    setCollections((c) => ({
-                      ...c,
-                      habits: c.habits.filter((x) => x.id !== id),
-                    }));
-                    notify("Hábito removido.");
+                    void deleteCloudHabit(userId, id)
+                      .then(() => {
+                        commitLocalState((prev) => ({
+                          ...prev,
+                          habits: prev.habits.filter((x) => x.id !== id),
+                        }));
+                        notify("Hábito removido.");
+                      })
+                      .catch((err) => {
+                        notify(
+                          err instanceof Error ? err.message : "Erro ao remover hábito.",
+                          "Sistema",
+                        );
+                      });
                   });
                 }}
               />
@@ -1512,7 +1729,26 @@ function AuthenticatedTerminal({
             <div hidden={page !== "Foco"}>
               <Focus
                 logs={focus}
-                record={(x) => setCollections((c) => ({ ...c, focus: [x, ...c.focus] }))}
+                onFocusStateChange={(isFocusing) => {
+                  void realtimeRef.current?.updatePresenceStatus(isFocusing);
+                }}
+                record={(x) => {
+                  void recordCloudFocus(userId, x)
+                    .then((saved) => {
+                      commitLocalState((prev) => ({
+                        ...prev,
+                        focus: [saved, ...prev.focus],
+                      }));
+                    })
+                    .catch((err) => {
+                      notify(
+                        err instanceof Error
+                          ? err.message
+                          : "Não foi possível salvar a sessão de foco na nuvem.",
+                        "Sistema",
+                      );
+                    });
+                }}
                 notify={notify}
               />
             </div>
@@ -1540,16 +1776,42 @@ function AuthenticatedTerminal({
                 title={title}
                 claim={(a) => {
                   if (a.ready && !achievementHistory[a.id]) {
-                    setCollections((c) => ({
-                      ...c,
-                      achievementHistory: { ...c.achievementHistory, [a.id]: today },
-                    }));
-                    notify(`Conquista resgatada: ${a.name}.`, "Conquistas");
+                    void claimCloudAchievement(a.id, today)
+                      .then(({ achievementId, unlockedAt }) => {
+                        commitLocalState((prev) => ({
+                          ...prev,
+                          achievementHistory: {
+                            ...prev.achievementHistory,
+                            [achievementId]: unlockedAt,
+                          },
+                        }));
+                        notify(`Conquista resgatada: ${a.name}.`, "Conquistas");
+                      })
+                      .catch((err) => {
+                        notify(
+                          err instanceof Error
+                            ? err.message
+                            : "Não foi possível resgatar a conquista.",
+                          "Sistema",
+                        );
+                      });
                   }
                 }}
                 equip={(nextTitle) => {
-                  setMeta((m) => ({ ...m, title: nextTitle }));
-                  notify("Título equipado.", "Conquistas");
+                  void updateCloudProfile(userId, { equippedTitle: nextTitle })
+                    .then(() => {
+                      commitLocalState((prev) => ({
+                        ...prev,
+                        profile: { ...prev.profile, equippedTitle: nextTitle },
+                      }));
+                      notify("Título equipado.", "Conquistas");
+                    })
+                    .catch((err) => {
+                      notify(
+                        err instanceof Error ? err.message : "Erro ao equipar título.",
+                        "Sistema",
+                      );
+                    });
                 }}
               />
             )}
@@ -1560,30 +1822,58 @@ function AuthenticatedTerminal({
                 balance={balance}
                 history={redemptions}
                 save={(r) => {
-                  setCollections((c) => ({ ...c, rewards: upsert(c.rewards, r) }));
-                  notify("Recompensa salva.");
+                  const isNew = !rewards.some((x) => x.id === r.id);
+                  void saveCloudReward(userId, r, isNew)
+                    .then((saved) => {
+                      commitLocalState((prev) => ({
+                        ...prev,
+                        rewards: upsert(prev.rewards, saved),
+                      }));
+                      notify("Recompensa salva na nuvem.");
+                    })
+                    .catch((err) => {
+                      notify(
+                        err instanceof Error ? err.message : "Erro ao salvar recompensa.",
+                        "Sistema",
+                      );
+                    });
                 }}
                 remove={(id) => {
                   const target = rewards.find((x) => x.id === id);
                   if (!target) return;
                   requestRemoval(target.name, () => {
-                    setCollections((c) => ({
-                      ...c,
-                      rewards: c.rewards.filter((x) => x.id !== id),
-                    }));
-                    notify("Recompensa removida.");
+                    void deleteCloudReward(userId, id)
+                      .then(() => {
+                        commitLocalState((prev) => ({
+                          ...prev,
+                          rewards: prev.rewards.filter((x) => x.id !== id),
+                        }));
+                        notify("Recompensa removida.");
+                      })
+                      .catch((err) => {
+                        notify(
+                          err instanceof Error ? err.message : "Erro ao remover recompensa.",
+                          "Sistema",
+                        );
+                      });
                   });
                 }}
                 redeem={(r) => {
                   if (balance >= r.cost) {
-                    setCollections((c) => ({
-                      ...c,
-                      redemptions: [
-                        { id: uid(), name: r.name, cost: r.cost, date: today },
-                        ...c.redemptions,
-                      ],
-                    }));
-                    notify(`Recompensa resgatada: ${r.name}.`);
+                    void redeemCloudReward(r.id, today)
+                      .then((saved) => {
+                        commitLocalState((prev) => ({
+                          ...prev,
+                          redemptions: [saved, ...prev.redemptions],
+                        }));
+                        notify(`Recompensa resgatada: ${r.name}.`);
+                      })
+                      .catch((err) => {
+                        notify(
+                          err instanceof Error ? err.message : "Saldo insuficiente ou erro de rede.",
+                          "Sistema",
+                        );
+                      });
                   }
                 }}
               />
@@ -1592,105 +1882,118 @@ function AuthenticatedTerminal({
             {page === "Comunidade" && (
               <CommunitySection
                 currentUser={currentUserPublic}
-                selfTabId={selfTabId}
+                selfTabId={userId}
                 players={communityPlayers}
-                friendIds={socialState.friendIds}
-                incomingRequests={socialState.incomingRequests}
-                outgoingRequests={socialState.outgoingRequests}
-                blockedIds={communityState.blockedIds}
-                reports={communityState.reports}
-                chatMessages={sharedChat}
+                friendIds={communityState.social.friendIds}
+                incomingRequests={communityState.social.incomingRequests}
+                outgoingRequests={communityState.social.outgoingRequests}
+                blockedIds={communityState.social.blockedIds}
+                reports={communityState.social.reports}
+                chatMessages={communityState.chatMessages}
                 unreadChatCount={unreadChatCount}
                 privacy={privacy}
-                onUpdatePrivacy={updatePrivacy}
-                onValidateIdentity={validateIdentity}
+                onUpdatePrivacy={(nextPrivacy) => {
+                  void updatePrivacy(nextPrivacy).catch((err) => {
+                    notify(
+                      err instanceof Error ? err.message : "Erro ao salvar privacidade.",
+                      "Sistema",
+                    );
+                  });
+                }}
+                onValidateIdentity={validateRemoteIdentity}
                 onRenameSelf={handleRenameSelf}
-                onSendChatMessage={handleSendChatMessage}
-                onClearChatChannel={handleClearChatChannel}
+                onSendChatMessage={(channelId, text) => {
+                  void handleSendChatMessage(channelId, text);
+                }}
+                onClearChatChannel={(channelId) => {
+                  void handleClearChatChannel(channelId);
+                }}
                 onMarkChatRead={markChatRead}
                 onAcceptRequest={(id) => {
-                  const graph = mutateSocialGraph(account.id, id, "accept", today);
-                  setSocialState(graph[account.id]);
-                  postNetworkEvent({
-                    type: "friend-accept",
-                    fromTabId: selfTabId,
-                    fromAccountId: account.id,
-                    fromName: profile.name,
-                    toAccountId: id,
-                  });
+                  const fId = communityState.social.friendshipIdByPeer[id];
+                  if (!fId) return;
+                  void respondCloudFriendRequest(fId, "accepted")
+                    .then(() => refreshCommunity())
+                    .catch((err) =>
+                      notify(err instanceof Error ? err.message : "Erro ao aceitar.", "Comunidade"),
+                    );
                 }}
                 onDeclineRequest={(id) => {
-                  const graph = mutateSocialGraph(account.id, id, "decline", today);
-                  setSocialState(graph[account.id]);
-                  postNetworkEvent({
-                    type: "friend-decline",
-                    fromTabId: selfTabId,
-                    toAccountId: id,
-                  });
+                  const fId = communityState.social.friendshipIdByPeer[id];
+                  if (!fId) return;
+                  void respondCloudFriendRequest(fId, "declined")
+                    .then(() => refreshCommunity())
+                    .catch((err) =>
+                      notify(err instanceof Error ? err.message : "Erro ao recusar.", "Comunidade"),
+                    );
                 }}
                 onSendRequest={(id) => {
-                  const graph = mutateSocialGraph(account.id, id, "send", today);
-                  setSocialState(graph[account.id]);
-                  postNetworkEvent({
-                    type: "friend-request",
-                    fromTabId: selfTabId,
-                    fromAccountId: account.id,
-                    fromName: profile.name,
-                    toAccountId: id,
-                  });
+                  void sendCloudFriendRequest(userId, id)
+                    .then(() => refreshCommunity())
+                    .catch((err) =>
+                      notify(
+                        err instanceof Error ? err.message : "Erro ao enviar solicitação.",
+                        "Comunidade",
+                      ),
+                    );
                 }}
                 onCancelRequest={(id) => {
-                  const graph = mutateSocialGraph(account.id, id, "cancel", today);
-                  setSocialState(graph[account.id]);
-                  postNetworkEvent({
-                    type: "friend-cancel",
-                    fromTabId: selfTabId,
-                    toAccountId: id,
-                  });
+                  const fId = communityState.social.friendshipIdByPeer[id];
+                  if (!fId) return;
+                  void deleteCloudFriendship(fId)
+                    .then(() => refreshCommunity())
+                    .catch((err) =>
+                      notify(err instanceof Error ? err.message : "Erro ao cancelar.", "Comunidade"),
+                    );
                 }}
                 onRemoveFriend={(id) => {
-                  const graph = mutateSocialGraph(account.id, id, "remove", today);
-                  setSocialState(graph[account.id]);
-                  postNetworkEvent({
-                    type: "friend-remove",
-                    fromTabId: selfTabId,
-                    toAccountId: id,
-                  });
+                  const fId = communityState.social.friendshipIdByPeer[id];
+                  if (!fId) return;
+                  void deleteCloudFriendship(fId)
+                    .then(() => refreshCommunity())
+                    .catch((err) =>
+                      notify(
+                        err instanceof Error ? err.message : "Erro ao remover amizade.",
+                        "Comunidade",
+                      ),
+                    );
                 }}
                 onBlockPlayer={(id) => {
-                  const graph = mutateSocialGraph(account.id, id, "block", today);
-                  setSocialState(graph[account.id]);
-                  setCollections((c) => ({
-                    ...c,
-                    community: {
-                      ...c.community,
-                      blockedIds: c.community.blockedIds.includes(id)
-                        ? c.community.blockedIds
-                        : [...c.community.blockedIds, id],
-                    },
-                  }));
+                  const fId = communityState.social.friendshipIdByPeer[id];
+                  void blockCloudPlayer(userId, id, fId)
+                    .then(() => refreshCommunity())
+                    .catch((err) =>
+                      notify(err instanceof Error ? err.message : "Erro ao bloquear.", "Comunidade"),
+                    );
                 }}
-                onUnblockPlayer={(id) =>
-                  setCollections((c) => ({
-                    ...c,
-                    community: {
-                      ...c.community,
-                      blockedIds: c.community.blockedIds.filter((x) => x !== id),
-                    },
-                  }))
-                }
-                onReportPlayer={(id, reason, details) =>
-                  setCollections((c) => ({
-                    ...c,
-                    community: {
-                      ...c.community,
-                      reports: [
-                        { id: uid(), playerId: id, reason, details, createdAt: today },
-                        ...c.community.reports,
-                      ],
-                    },
-                  }))
-                }
+                onUnblockPlayer={(id) => {
+                  void unblockCloudPlayer(userId, id)
+                    .then(() => refreshCommunity())
+                    .catch((err) =>
+                      notify(
+                        err instanceof Error ? err.message : "Erro ao desbloquear.",
+                        "Comunidade",
+                      ),
+                    );
+                }}
+                onReportPlayer={(id, reason, details) => {
+                  void reportCloudPlayer(userId, id, reason, details)
+                    .then((rep) => {
+                      setCommunityState((prev) => ({
+                        ...prev,
+                        social: {
+                          ...prev.social,
+                          reports: [rep, ...prev.social.reports],
+                        },
+                      }));
+                    })
+                    .catch((err) =>
+                      notify(
+                        err instanceof Error ? err.message : "Erro ao registrar denúncia.",
+                        "Comunidade",
+                      ),
+                    );
+                }}
                 notify={notify}
               />
             )}
@@ -1700,36 +2003,55 @@ function AuthenticatedTerminal({
                 profile={profile}
                 privacy={privacy}
                 storageInfo={{
-                  backend: storageBackend,
+                  backend: "supabase",
+                  syncStatus,
                   lastSavedAt,
                   missionsCount: missions.length,
                   goalsCount: goals.length,
                   habitsCount: habits.length,
                   focusCount: focus.length,
                   rewardsCount: rewards.length,
+                  localMigrationCount: migrationCandidates.length,
                 }}
-                accountEmail={account.email}
-                validateIdentity={validateIdentity}
-                save={(p) => {
-                  updateProfile(p);
-                  const item = makeNotice("Preferências atualizadas.");
+                accountEmail={userEmail}
+                validateIdentity={validateRemoteIdentity}
+                save={async (p) => {
+                  await updateProfile(p);
+                  const item = makeNotice("Preferências atualizadas e sincronizadas.");
                   setNotice(p.alerts ? item : null);
-                  setCollections((c) => ({ ...c, messages: [item, ...c.messages].slice(0, 40) }));
+                  commitLocalState((prev) => ({
+                    ...prev,
+                    messages: [item, ...prev.messages].slice(0, 40),
+                  }));
+                  void createCloudNotice(userId, item);
                 }}
-                savePrivacy={updatePrivacy}
+                savePrivacy={async (nextPriv) => {
+                  await updatePrivacy(nextPriv);
+                }}
                 onExportBackup={handleExportBackup}
                 onImportBackup={handleImportBackup}
                 onClearAllData={handleClearAllData}
+                onOpenMigration={() => setShowMigrationModal(true)}
+                onDeleteAccount={async () => {
+                  const res = await deleteCloudAccount();
+                  if (!res.ok) {
+                    notify(res.error, "Sistema");
+                  }
+                }}
                 onReplayOpening={() => setAwake(true)}
-                onLogout={onLogout}
+                onLogout={() => {
+                  void onLogout();
+                }}
               />
             )}
           </ModuleErrorBoundary>
 
           <footer>
-            <span>ASCEND // ARMAZENAMENTO LOCAL NO NAVEGADOR</span>
+            <span>ASCEND // SINCRONIZADO NA NUVEM (SUPABASE)</span>
             <span>
-              Dados salvos apenas neste dispositivo (sem sincronização entre dispositivos).
+              {syncStatus === "error"
+                ? "Sem conexão em tempo real no momento; alterações serão validadas ao reconectar."
+                : "Dados sincronizados em tempo real entre dispositivos com isolamento por conta."}
             </span>
           </footer>
         </main>
@@ -1794,7 +2116,13 @@ function AuthenticatedTerminal({
             <button type="button" className="secondary" onClick={() => navigate("Configurações")}>
               Backup e ajustes
             </button>
-            <button type="button" className="secondary danger" onClick={onLogout}>
+            <button
+              type="button"
+              className="secondary danger"
+              onClick={() => {
+                void onLogout();
+              }}
+            >
               Sair da conta
             </button>
             <button type="button" autoFocus className="cta" onClick={() => setModal("")}>
@@ -1831,13 +2159,24 @@ function AuthenticatedTerminal({
               className="cta"
               disabled={!pendingPoints || pendingPoints > points}
               onClick={() => {
-                const added = Object.entries(draft).flatMap(([code, n]) =>
-                  Array.from({ length: n }, () => ({ code, date: today })),
-                );
-                setCollections((c) => ({ ...c, events: [...c.events, ...added] }));
-                setDraft({});
-                setModal("");
-                notify("Distribuição confirmada.", "Progressão");
+                void distributeCloudAttributes(draft, today)
+                  .then((added) => {
+                    commitLocalState((prev) => ({
+                      ...prev,
+                      events: [...prev.events, ...added],
+                    }));
+                    setDraft({});
+                    setModal("");
+                    notify("Distribuição confirmada e sincronizada.", "Progressão");
+                  })
+                  .catch((err) => {
+                    notify(
+                      err instanceof Error
+                        ? err.message
+                        : "Não foi possível confirmar a distribuição.",
+                      "Sistema",
+                    );
+                  });
               }}
             >
               Confirmar pontos
@@ -1852,7 +2191,7 @@ function AuthenticatedTerminal({
           kicker="// AÇÃO IRREVERSÍVEL"
           close={() => setConfirmation(null)}
         >
-          <p>Remover “{confirmation.name}” do armazenamento local?</p>
+          <p>Remover “{confirmation.name}” da sua conta sincronizada?</p>
           <div className="action-row">
             <button
               type="button"
@@ -1871,6 +2210,153 @@ function AuthenticatedTerminal({
               }}
             >
               Remover item
+            </button>
+          </div>
+        </SystemWindow>
+      )}
+
+      {showMigrationModal && migrationCandidates.length > 0 && (
+        <SystemWindow
+          title="Migrar dados locais para a nuvem"
+          kicker="// MIGRAÇÃO SEGURA DE DADOS"
+          close={() => !migrationStatus.running && setShowMigrationModal(false)}
+        >
+          <p>
+            Conta conectada: <strong>{profile.name}</strong> (
+            <span className="tech">{userEmail || profile.username}</span>). Selecione qual conta
+            local deste navegador deseja importar de forma idempotente:
+          </p>
+
+          {migrationStatus.error && (
+            <p className="field-error" role="alert">
+              {migrationStatus.error}
+            </p>
+          )}
+
+          <div className="grid gap-3">
+            {migrationCandidates.map((cand) => {
+              const isCompleted =
+                cand.alreadyMigratedToCurrent ||
+                migrationStatus.completedForId === cand.localAccountId;
+              return (
+                <div className="panel p-3" key={cand.localAccountId}>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <strong>{cand.displayName}</strong>{" "}
+                      <span className="tech">{cand.username}</span>
+                      {cand.email && <p className="text-xs">{cand.email}</p>}
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {cand.emailMatches ? (
+                        <span className="badge self-badge">E-MAIL COMPATÍVEL</span>
+                      ) : (
+                        <span className="badge">CONFIRMAR VÍNCULO</span>
+                      )}
+                      {isCompleted && <span className="badge friend-badge">MIGRADO</span>}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-2 mt-2">
+                    <span className="badge">{cand.counts.missions} missões</span>
+                    <span className="badge">{cand.counts.goals} objetivos</span>
+                    <span className="badge">{cand.counts.habits} hábitos</span>
+                    <span className="badge">{cand.counts.focus} foco</span>
+                    <span className="badge">{cand.counts.rewards} recompensas</span>
+                  </div>
+                  <div className="action-row mt-3">
+                    <button
+                      type="button"
+                      className="cta"
+                      disabled={migrationStatus.running}
+                      onClick={() => {
+                        void (async () => {
+                          setMigrationStatus({ running: true, error: "" });
+                          const result = await executeLocalAccountMigration({
+                            candidate: cand,
+                            cloudUserId: userId,
+                            currentAvatarPath: currentAccount?.profile.avatarPath ?? "",
+                          });
+                          if (!result.ok) {
+                            setMigrationStatus({ running: false, error: result.error });
+                            return;
+                          }
+                          await refreshCloudAccount();
+                          await refreshCommunity();
+                          const refreshedCands = await inspectLocalMigrationCandidates(
+                            userId,
+                            userEmail,
+                            profile.username,
+                          );
+                          setMigrationCandidates(refreshedCands);
+                          setMigrationStatus({
+                            running: false,
+                            error: "",
+                            completedForId: cand.localAccountId,
+                            verifiedCounts: result.verifiedCounts,
+                            migratedAvatar: result.migratedAvatar,
+                            migratedChatCount: result.migratedChatCount,
+                          });
+                          notify(
+                            `Migração concluída e verificada para ${cand.displayName}.`,
+                            "Sistema",
+                          );
+                        })();
+                      }}
+                    >
+                      {migrationStatus.running
+                        ? "Migrando..."
+                        : isCompleted
+                          ? "Reimportar sem duplicar"
+                          : "Migrar para esta conta"}
+                    </button>
+
+                    {isCompleted && (
+                      <button
+                        type="button"
+                        className="secondary danger"
+                        disabled={migrationStatus.running}
+                        onClick={() => {
+                          void (async () => {
+                            try {
+                              await cleanupMigratedLocalAccount(cand.localAccountId, userId);
+                              const refreshedCands = await inspectLocalMigrationCandidates(
+                                userId,
+                                userEmail,
+                                profile.username,
+                              );
+                              setMigrationCandidates(refreshedCands);
+                              notify(
+                                "Cópia local removida após confirmação da nuvem.",
+                                "Sistema",
+                              );
+                            } catch (err) {
+                              setMigrationStatus({
+                                running: false,
+                                error:
+                                  err instanceof Error
+                                    ? err.message
+                                    : "Erro ao limpar cópia local.",
+                              });
+                            }
+                          })();
+                        }}
+                      >
+                        Remover cópia local
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="action-row">
+            <button
+              type="button"
+              className="secondary"
+              disabled={migrationStatus.running}
+              onClick={() => setShowMigrationModal(false)}
+            >
+              Fechar
             </button>
           </div>
         </SystemWindow>
